@@ -1,0 +1,6 @@
+/dist/
+/icom-tci-bridge
+/config.json
+/src-tauri/target/
+.DS_Store
+*.swp

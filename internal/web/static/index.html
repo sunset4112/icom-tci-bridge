@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>基阳桥接器</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="icon" type="image/png" href="/icon.png">
+<style>
+  :root {
+    --bg: #0b0f16;
+    --panel: #131923;
+    --panel2: #1a2230;
+    --panel3: #0d121b;
+    --border: #263244;
+    --text: #e6edf5;
+    --muted: #8b9bb0;
+    --accent: #38bdf8;
+    --accent2: #0ea5e9;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  input, select, textarea, .logs, .tci-addr { user-select: text; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    line-height: 1.45;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 20px;
+    background: rgba(19, 25, 35, 0.94);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .summary-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .badge {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+    background: #1b2535;
+    color: var(--accent);
+    border: 1px solid #2b415e;
+    font-family: var(--mono);
+  }
+  .badge-green { color: #86efac; border-color: #166534; background: rgba(34, 197, 94, 0.12); }
+  .badge-red { color: #fca5a5; border-color: #7f1d1d; background: rgba(239, 68, 68, 0.16); }
+  .badge-muted { color: var(--muted); border-color: var(--border); background: var(--panel2); }
+
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: 0.15s;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .btn:hover { border-color: var(--accent); background: #212b3c; }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
+  .btn-primary:hover { background: #0369a1; }
+  .btn-danger { background: #7f1d1d; border-color: var(--red); color: #fecaca; font-weight: 600; }
+  .btn-danger:hover { background: #991b1b; }
+  .btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 6px; }
+
+  main { max-width: 1400px; margin: 0 auto; padding: 16px 20px 32px; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(510px, 1fr));
+    gap: 16px;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+  }
+  .card.tx-active { border-color: var(--red); box-shadow: 0 0 0 1px rgba(239,68,68,0.45), 0 8px 24px rgba(239,68,68,0.12); }
+
+  .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .rig-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: #4b5563; flex-shrink: 0; }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.tx { background: var(--red); box-shadow: 0 0 10px var(--red); }
+  .submeta { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
+
+  .vfo-panel {
+    background: var(--panel3);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+  .vfo-clickable { cursor: pointer; border-radius: 6px; padding: 2px 6px; margin: -2px -6px; transition: background 0.15s; }
+  .vfo-clickable:hover { background: rgba(56, 189, 248, 0.1); }
+  .vfo-main { font-family: var(--mono); font-size: 28px; font-weight: 700; letter-spacing: 1px; color: #f8fafc; line-height: 1.15; }
+  .vfo-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-top: 2px; cursor: pointer; display: inline-block; }
+  .vfo-sub:hover { color: var(--accent); }
+  .vfo-hint { font-size: 10px; color: #64748b; margin-left: 6px; }
+
+  .status-pills { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+  }
+  .pill.ptt { background: rgba(239,68,68,0.22); border-color: var(--red); color: #fca5a5; font-weight: 700; }
+  .pill.rx { background: rgba(34,197,94,0.12); border-color: #166534; color: #86efac; }
+
+  .band-bar {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .band-label { font-size: 11px; color: var(--muted); margin-right: 2px; }
+  .chip-btn {
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--text);
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-family: var(--mono);
+    cursor: pointer;
+    transition: 0.12s;
+  }
+  .chip-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .chip-btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 700; }
+
+  .cat-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 10px;
+  }
+  .mode-group { display: flex; gap: 4px; flex-wrap: wrap; }
+  .pwr-box { display: flex; align-items: center; gap: 6px; font-size: 11px; font-family: var(--mono); color: var(--muted); }
+  input[type="range"] {
+    accent-color: var(--accent);
+    cursor: pointer;
+    height: 4px;
+    margin: 0;
+  }
+
+  .meters { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .meter {
+    background: var(--panel2);
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .meter-hdr { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .bar-bg { height: 7px; background: #0a0e14; border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #22c55e, #eab308 70%, #ef4444); transition: width 0.12s linear; }
+  .s-ticks { display: flex; justify-content: space-between; font-size: 9px; color: #64748b; font-family: var(--mono); }
+  .gain-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+  .gain-row input[type="range"] { width: 78px; }
+
+  .tci-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: var(--panel2);
+    border: 1px dashed var(--border);
+    padding: 7px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .tci-addr {
+    font-family: var(--mono);
+    color: var(--accent);
+    font-weight: 700;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.1);
+  }
+  .tci-addr:hover { background: rgba(56, 189, 248, 0.22); }
+
+  .note { font-size: 11px; color: #fbbf24; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.25); padding: 5px 9px; border-radius: 6px; }
+  .err { font-size: 11px; color: #fca5a5; background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.3); padding: 5px 9px; border-radius: 6px; font-family: var(--mono); }
+
+  details.log-drawer summary {
+    cursor: pointer;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+    outline: none;
+  }
+  .logs {
+    margin-top: 6px;
+    background: #090d14;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    height: 105px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #9ca3af;
+    white-space: pre-wrap;
+  }
+
+  .card-actions { display: flex; gap: 8px; justify-content: space-between; align-items: center; }
+
+  dialog {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+    width: min(560px, 94vw);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+  }
+  dialog::backdrop { background: rgba(0,0,0,0.68); }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; margin-top: 12px; }
+  label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 4px; }
+  input:not([type="range"]):not([type="checkbox"]), select {
+    background: #0a0e14;
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 13px;
+    font-family: var(--mono);
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .guide-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; line-height: 1.65; }
+  .guide-list code { font-family: var(--mono); color: var(--text); background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: #1e293b;
+    border: 1px solid var(--accent);
+    color: #f8fafc;
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-family: var(--mono);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: 0.2s;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <img src="/icon.png" alt="基阳桥接器" width="32" height="32" style="border-radius:7px;flex-shrink:0">
+    <div>
+      <div class="brand-title">基阳桥接器 <span class="badge" id="appBadge">Desktop</span></div>
+      <div class="brand-sub" id="cfgPathLine">IC-7300MK2 / IC-705 → TCI 网络桥接</div>
+    </div>
+  </div>
+
+  <div class="summary-pills">
+    <span class="badge badge-green" id="onlineSummary">在线 0/0</span>
+    <span class="badge badge-muted" id="clientSummary">TCI 客户端 0</span>
+  </div>
+
+  <div class="top-actions">
+    <button class="btn" onclick="document.getElementById('guideModal').showModal()">WSJT-X 指南</button>
+    <button class="btn btn-primary" onclick="openAddModal()">+ 添加电台</button>
+    <button class="btn btn-danger" onclick="pttOffAll()">全部释放 PTT</button>
+  </div>
+</header>
+
+<main>
+  <div id="rigs" class="grid"></div>
+</main>
+
+<dialog id="editModal">
+  <form method="dialog" onsubmit="saveRig(event)">
+    <h3 id="modalTitle" style="margin:0 0 6px">配置电台</h3>
+    <div class="form-grid">
+      <label>ID (唯一标识)<input id="f_id" required></label>
+      <label>显示名称<input id="f_name" required></label>
+      <label>电台型号
+        <select id="f_model" onchange="onModelChange()">
+          <option value="IC-7300MK2">IC-7300MK2 (CI-V 0xB6)</option>
+          <option value="IC-705">IC-705 (CI-V 0xA4)</option>
+          <option value="GENERIC">GENERIC</option>
+        </select>
+      </label>
+      <label>CI-V 地址 (0xB6 / 0xA4 / auto)<input id="f_civ" required></label>
+      <label>电台 IP / Host<input id="f_host" required></label>
+      <label>控制端口 (默认 50001)<input id="f_port" type="number" value="50001" required></label>
+      <label>用户名<input id="f_user"></label>
+      <label>密码 (留空保留原密码)<input id="f_pass" type="password"></label>
+      <label>TCI 监听地址<input id="f_tci" required placeholder="127.0.0.1:40001"></label>
+      <label>电台采样率 (Hz)
+        <select id="f_rate">
+          <option value="48000">48000</option>
+          <option value="24000">24000</option>
+          <option value="16000">16000</option>
+          <option value="12000">12000</option>
+          <option value="8000">8000</option>
+        </select>
+      </label>
+      <label>RX 增益<input id="f_rxgain" type="number" step="0.1" value="1.0"></label>
+      <label>TX 增益<input id="f_txgain" type="number" step="0.1" value="1.0"></label>
+      <label>PTT 超时保护 (秒)<input id="f_maxtx" type="number" value="180"></label>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin-top:18px">
+        <input id="f_enabled" type="checkbox" checked style="width:auto"> 启用该电台桥接
+      </label>
+    </div>
+    <div id="formErr" class="err" style="display:none;margin-top:10px"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn" onclick="document.getElementById('editModal').close()">取消</button>
+      <button type="submit" class="btn btn-primary">保存并重启桥接</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="guideModal">
+  <h3 style="margin:0 0 8px;color:var(--accent)">WSJT-X Improved / JTDX 接入指南（零虚拟声卡）</h3>
+  <ul class="guide-list">
+    <li><b>IC-7300MK2（网线 LAN）</b>：开启 <code>Network Control = ON</code>，端口 <code>50001</code>，CI-V 默认 <code>0xB6</code>；务必设置 <code>SET &gt; Connectors &gt; MOD Input &gt; DATA MOD = LAN</code>。</li>
+    <li><b>IC-705（Wi-Fi WLAN）</b>：连入同一局域网并开启远程控制，端口 <code>50001</code>，CI-V 默认 <code>0xA4</code>；务必设置 <code>SET &gt; Connectors &gt; MOD Input &gt; DATA MOD = WLAN</code>。</li>
+    <li><b>WSJT-X / JTDX 端</b>：<code>Settings &gt; Radio</code> 选择 <b>TCI Client</b>，Server 填入卡片上的 <b>TCI 端点</b>（如 <code>127.0.0.1:40001</code> 或 <code>127.0.0.1:40002</code>），<code>Mode = Data/Pkt</code>，<code>PTT = CAT</code>；<code>Settings &gt; Audio</code> 输入输出均选择 <b>TCI Audio</b>。</li>
+    <li><b>双机同时运行</b>：使用 <code>wsjtx --rig-name=IC7300MK2</code> 和 <code>wsjtx --rig-name=IC705</code> 同时连接两台电台。</li>
+    <li><b>后台驻留</b>：关闭窗口后程序会保留在 macOS 顶部菜单栏 / Windows 系统托盘继续为 WSJT-X 提供服务；若需彻底退出请从菜单栏/托盘点击退出。</li>
+  </ul>
+  <div style="margin-top:14px;padding:10px 12px;background:#0a0e14;border:1px solid var(--border);border-radius:8px;">
+    <div style="font-size:12px;font-weight:700;color:#fbbf24;margin-bottom:6px;">发给其他 Mac 用户（首次打开解除 Gatekeeper 拦截命令）</div>
+    <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+      <code id="shareMacCmd" style="font-family:var(--mono);font-size:11px;color:#38bdf8;word-break:break-all;">xattr -cr /Applications/基阳桥接器.app &amp;&amp; open /Applications/基阳桥接器.app</code>
+      <button class="btn btn-sm" onclick="copyShareCmd()">复制命令</button>
+    </div>
+  </div>
+  <div class="modal-actions">
+    <button class="btn btn-primary" onclick="document.getElementById('guideModal').close()">知道了</button>
+  </div>
+</dialog>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const HF_BANDS = [
+  { label: '80m', hz: 3573000 },
+  { label: '40m', hz: 7074000 },
+  { label: '30m', hz: 10136000 },
+  { label: '20m', hz: 14074000 },
+  { label: '17m', hz: 18100000 },
+  { label: '15m', hz: 21074000 },
+  { label: '12m', hz: 24915000 },
+  { label: '10m', hz: 28074000 },
+  { label: '6m',  hz: 50313000 }
+];
+const VHF_BANDS = [
+  { label: '2m',   hz: 144174000 },
+  { label: '70cm', hz: 432174000 }
+];
+const MODES = ['DIGU', 'DIGL', 'USB', 'LSB', 'CW', 'NFM'];
+
+let cachedRigs = [];
+let cachedConfig = {};
+let dragging = new Set();
+let logDrawerOpen = {};
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), 1800);
+}
+
+function fmtFreq(hz) {
+  if (!hz) return '---.---.---';
+  const s = String(hz).padStart(7, '0');
+  const len = s.length;
+  return s.slice(0, len - 6) + '.' + s.slice(len - 6, len - 3) + '.' + s.slice(len - 3);
+}
+
+function parseFreqInput(raw) {
+  const txt = String(raw || '').trim().toLowerCase();
+  if (!txt) return 0;
+  const num = parseFloat(txt.replace(/[^0-9.]/g, ''));
+  if (!isFinite(num) || num <= 0) return 0;
+  if (txt.includes('.')) {
+    if (num < 1000) return Math.round(num * 1e6); // MHz e.g. 14.074
+    return Math.round(num * 1000); // kHz e.g. 14074.5
+  }
+  if (num < 1000) return Math.round(num * 1e6);
+  if (num < 600000) return Math.round(num * 1000); // kHz e.g. 7074
+  return Math.round(num); // Hz e.g. 14074000
+}
+
+function dbToPct(db, minDb = -70, maxDb = 0) {
+  if (db <= minDb) return 0;
+  if (db >= maxDb) return 100;
+  return Math.round(((db - minDb) / (maxDb - minDb)) * 100);
+}
+
+function smeterPct(dbm) {
+  return dbToPct(dbm, -127, -13);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function fetchAppInfo() {
+  try {
+    const res = await fetch('/api/app');
+    if (!res.ok) return;
+    const info = await res.json();
+    document.getElementById('appBadge').textContent = `v${info.version} · ${info.os}/${info.arch}`;
+    if (info.config_path) {
+      document.getElementById('cfgPathLine').textContent = `配置: ${info.config_path}`;
+    }
+  } catch (_) {}
+}
+
+async function refresh() {
+  if (dragging.size > 0) return;
+  try {
+    const [stRes, cfgRes] = await Promise.all([fetch('/api/status'), fetch('/api/config')]);
+    const st = await stRes.json();
+    cachedConfig = await cfgRes.json();
+    cachedRigs = st.rigs || [];
+    render();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function render() {
+  const online = cachedRigs.filter(r => r.connected).length;
+  const clients = cachedRigs.reduce((acc, r) => acc + (r.tci_clients || 0), 0);
+  const onEl = document.getElementById('onlineSummary');
+  onEl.textContent = `在线 ${online}/${cachedRigs.length}`;
+  onEl.className = online > 0 ? 'badge badge-green' : 'badge badge-muted';
+  document.getElementById('clientSummary').textContent = `TCI 客户端 ${clients}`;
+
+  const root = document.getElementById('rigs');
+  root.innerHTML = cachedRigs.map(r => {
+    const dotClass = r.ptt ? 'dot tx' : (r.connected ? 'dot on' : 'dot');
+    const stateLabel = !r.enabled ? '已停用' : (r.connected ? (r.ptt ? '发射中 (TX)' : '在线 (RX)') : '等待/重连中');
+    const stateBadge = r.ptt ? 'badge-red' : (r.connected ? 'badge-green' : 'badge-muted');
+    const bands = (r.model === 'IC-705' || r.model === 'GENERIC') ? HF_BANDS.concat(VHF_BANDS) : HF_BANDS;
+    const rxGain = (r.rx_gain || 1.0).toFixed(1);
+    const txGain = (r.tx_gain || 1.0).toFixed(1);
+    const isOpen = !!logDrawerOpen[r.id];
+
+    return `
+      <div class="card ${r.ptt ? 'tx-active' : ''}">
+        <div class="card-top">
+          <div>
+            <div class="rig-title">
+              <span class="${dotClass}"></span>
+              ${esc(r.name)}
+              <span class="badge">${esc(r.model)}</span>
+              <span class="badge ${stateBadge}">${stateLabel}</span>
+            </div>
+            <div class="submeta">${esc(r.icom_host)}:${r.icom_port} · CI-V ${esc(r.civ_addr)} · ${r.audio_sample_rate} Hz</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-sm" onclick="toggleRig('${esc(r.id)}')">${r.enabled ? '停用' : '启用'}</button>
+            <button class="btn btn-sm" onclick="openEditModal('${esc(r.id)}')">设置</button>
+          </div>
+        </div>
+
+        <div class="vfo-panel">
+          <div>
+            <div class="vfo-clickable" title="点击输入频率 (MHz/kHz/Hz)" onclick="promptVFO('${esc(r.id)}', 0, ${r.vfo_a || 0})">
+              <div class="vfo-main">${fmtFreq(r.vfo_a)}</div>
+            </div>
+            <div class="vfo-sub" onclick="promptVFO('${esc(r.id)}', 1, ${r.vfo_b || 0})">
+              VFO B: ${fmtFreq(r.vfo_b)} Hz <span class="vfo-hint">点击调频</span>
+            </div>
+          </div>
+          <div class="status-pills">
+            <span class="pill">${esc(r.mode || '---')}</span>
+            <span class="pill">PWR ${r.drive}%</span>
+            <button class="chip-btn ${r.split ? 'active' : ''}" onclick="setCAT('${esc(r.id)}', {split: ${!r.split}})">SPLIT</button>
+            <span class="pill ${r.ptt ? 'ptt' : 'rx'}">${r.ptt ? 'TX ON' : 'RX'}</span>
+          </div>
+        </div>
+
+        <div class="band-bar">
+          <span class="band-label">FT8:</span>
+          ${bands.map(b => `<button class="chip-btn ${Math.abs((r.vfo_a||0) - b.hz) < 5000 ? 'active' : ''}" onclick="tuneBand('${esc(r.id)}', ${b.hz})">${b.label}</button>`).join('')}
+        </div>
+
+        <div class="cat-bar">
+          <div class="mode-group">
+            ${MODES.map(m => `<button class="chip-btn ${r.mode === m ? 'active' : ''}" onclick="setCAT('${esc(r.id)}', {mode:'${m}'})">${m}</button>`).join('')}
+          </div>
+          <div class="pwr-box">
+            <span>PWR</span>
+            <input type="range" min="0" max="100" step="1" value="${r.drive}"
+              onpointerdown="dragging.add('${esc(r.id)}-pwr')"
+              onpointerup="dragging.delete('${esc(r.id)}-pwr')"
+              oninput="this.nextElementSibling.textContent=this.value+'%'"
+              onchange="dragging.delete('${esc(r.id)}-pwr'); setCAT('${esc(r.id)}', {drive: parseInt(this.value, 10)})">
+            <span style="min-width:32px;text-align:right">${r.drive}%</span>
+          </div>
+        </div>
+
+        <div class="meters">
+          <div class="meter">
+            <div class="meter-hdr"><span>S-METER</span><span>${r.s_meter_dbm} dBm</span></div>
+            <div class="bar-bg"><div class="bar-fill" style="width:${smeterPct(r.s_meter_dbm)}%"></div></div>
+            <div class="s-ticks"><span>S1</span><span>S5</span><span>S9</span><span>+20</span><span>+60</span></div>
+          </div>
+          <div class="meter">
+            <div class="meter-hdr"><span>RX AUDIO</span><span>${r.rx_level_db.toFixed(1)} dB</span></div>
+            <div class="bar-bg"><div class="bar-fill" style="width:${dbToPct(r.rx_level_db)}%"></div></div>
+            <div class="gain-row">
+              <span>RX增益</span>
+              <input type="range" min="0.1" max="3.0" step="0.1" value="${rxGain}"
+                onpointerdown="dragging.add('${esc(r.id)}-rx')"
+                onpointerup="dragging.delete('${esc(r.id)}-rx')"
+                oninput="this.nextElementSibling.textContent=parseFloat(this.value).toFixed(1)+'x'"
+                onchange="dragging.delete('${esc(r.id)}-rx'); setGains('${esc(r.id)}', parseFloat(this.value), ${txGain})">
+              <span>${rxGain}x</span>
+            </div>
+          </div>
+          <div class="meter">
+            <div class="meter-hdr"><span>TX AUDIO</span><span>${r.tx_level_db.toFixed(1)} dB</span></div>
+            <div class="bar-bg"><div class="bar-fill" style="width:${dbToPct(r.tx_level_db)}%"></div></div>
+            <div class="gain-row">
+              <span>TX增益</span>
+              <input type="range" min="0.1" max="3.0" step="0.1" value="${txGain}"
+                onpointerdown="dragging.add('${esc(r.id)}-tx')"
+                onpointerup="dragging.delete('${esc(r.id)}-tx')"
+                oninput="this.nextElementSibling.textContent=parseFloat(this.value).toFixed(1)+'x'"
+                onchange="dragging.delete('${esc(r.id)}-tx'); setGains('${esc(r.id)}', ${rxGain}, parseFloat(this.value))">
+              <span>${txGain}x</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="tci-row">
+          <div>TCI 地址: <span class="tci-addr" title="点击复制给 WSJT-X" onclick="copyText('${esc(r.tci_listen)}')">${esc(r.tci_listen)}</span></div>
+          <div style="font-family:var(--mono);color:var(--muted)">客户端: ${r.tci_clients} · RX:${r.rx_packets} TX:${r.tx_packets}</div>
+        </div>
+
+        <div class="note">电台设置提醒: ${esc(r.data_mod_note)}</div>
+        ${r.last_error ? `<div class="err">错误: ${esc(r.last_error)}</div>` : ''}
+
+        <details class="log-drawer" ${isOpen ? 'open' : ''} ontoggle="logDrawerOpen['${esc(r.id)}']=this.open">
+          <summary>运行日志 (${(r.logs || []).length} 条)</summary>
+          <div class="logs">${esc((r.logs || []).slice(-16).join('\n'))}</div>
+        </details>
+
+        <div class="card-actions">
+          <button class="btn btn-danger btn-sm" onclick="pttOff('${esc(r.id)}')">紧急释放 PTT</button>
+          <button class="btn btn-sm" onclick="deleteRig('${esc(r.id)}')">删除电台</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function copyText(txt) {
+  navigator.clipboard?.writeText(txt);
+  showToast('已复制 TCI 地址: ' + txt);
+}
+
+function copyShareCmd() {
+  const txt = document.getElementById('shareMacCmd').textContent;
+  navigator.clipboard?.writeText(txt);
+  showToast('已复制 Mac 解除拦截命令');
+}
+
+async function setCAT(id, payload) {
+  const res = await fetch(`/api/rigs/${encodeURIComponent(id)}/cat`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    showToast('CAT 失败: ' + (d.error || res.status));
+    return;
+  }
+  refresh();
+}
+
+async function tuneBand(id, hz) {
+  await setCAT(id, { vfo_a: hz, mode: 'DIGU' });
+  showToast(`已切换至 ${(hz / 1e6).toFixed(3)} MHz DIGU`);
+}
+
+function promptVFO(id, ch, currentHz) {
+  const curMHz = currentHz ? (currentHz / 1e6).toFixed(6) : '14.074000';
+  const val = prompt(`输入 VFO ${ch === 0 ? 'A' : 'B'} 频率（支持 MHz 如 14.074 或 kHz 如 7074）：`, curMHz);
+  if (val === null) return;
+  const hz = parseFreqInput(val);
+  if (!hz) {
+    showToast('无效频率格式');
+    return;
+  }
+  setCAT(id, ch === 0 ? { vfo_a: hz } : { vfo_b: hz });
+}
+
+async function setGains(id, rxGain, txGain) {
+  const res = await fetch(`/api/rigs/${encodeURIComponent(id)}/gains`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ rx_gain: rxGain, tx_gain: txGain })
+  });
+  if (res.ok) {
+    showToast(`增益已更新 RX=${rxGain.toFixed(1)}x TX=${txGain.toFixed(1)}x`);
+  }
+  refresh();
+}
+
+async function toggleRig(id) {
+  await fetch(`/api/rigs/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+  refresh();
+}
+
+async function pttOff(id) {
+  await fetch(`/api/rigs/${encodeURIComponent(id)}/ptt-off`, { method: 'POST' });
+  showToast('已发送释放 PTT');
+  refresh();
+}
+
+async function pttOffAll() {
+  await fetch('/api/ptt-off-all', { method: 'POST' });
+  showToast('已对全部电台执行紧急释放 PTT');
+  refresh();
+}
+
+async function deleteRig(id) {
+  if (!confirm(`确定删除电台 ${id}？`)) return;
+  await fetch(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  refresh();
+}
+
+function onModelChange() {
+  const m = document.getElementById('f_model').value;
+  if (m === 'IC-7300MK2') document.getElementById('f_civ').value = '0xB6';
+  else if (m === 'IC-705') document.getElementById('f_civ').value = '0xA4';
+}
+
+function openAddModal() {
+  document.getElementById('modalTitle').textContent = '添加新电台';
+  document.getElementById('f_id').value = 'rig-' + (cachedRigs.length + 1);
+  document.getElementById('f_id').readOnly = false;
+  document.getElementById('f_name').value = 'IC-7300MK2';
+  document.getElementById('f_model').value = 'IC-7300MK2';
+  document.getElementById('f_civ').value = '0xB6';
+  document.getElementById('f_host').value = '192.168.1.100';
+  document.getElementById('f_port').value = 50001;
+  document.getElementById('f_user').value = 'user';
+  document.getElementById('f_pass').value = '';
+  document.getElementById('f_tci').value = `127.0.0.1:${40001 + cachedRigs.length}`;
+  document.getElementById('f_rate').value = '48000';
+  document.getElementById('f_rxgain').value = '1.0';
+  document.getElementById('f_txgain').value = '1.0';
+  document.getElementById('f_maxtx').value = '180';
+  document.getElementById('f_enabled').checked = true;
+  document.getElementById('formErr').style.display = 'none';
+  document.getElementById('editModal').showModal();
+}
+
+function openEditModal(id) {
+  const rc = (cachedConfig.rigs || []).find(x => x.id === id);
+  if (!rc) return;
+  document.getElementById('modalTitle').textContent = '设置电台: ' + rc.name;
+  document.getElementById('f_id').value = rc.id;
+  document.getElementById('f_id').readOnly = true;
+  document.getElementById('f_name').value = rc.name;
+  document.getElementById('f_model').value = rc.model;
+  document.getElementById('f_civ').value = rc.civ_address;
+  document.getElementById('f_host').value = rc.icom_host;
+  document.getElementById('f_port').value = rc.icom_port;
+  document.getElementById('f_user').value = rc.username;
+  document.getElementById('f_pass').value = rc.password || '';
+  document.getElementById('f_tci').value = rc.tci_listen;
+  document.getElementById('f_rate').value = String(rc.audio_sample_rate || 48000);
+  document.getElementById('f_rxgain').value = String(rc.rx_gain || 1.0);
+  document.getElementById('f_txgain').value = String(rc.tx_gain || 1.0);
+  document.getElementById('f_maxtx').value = String(rc.max_tx_seconds || 180);
+  document.getElementById('f_enabled').checked = !!rc.enabled;
+  document.getElementById('formErr').style.display = 'none';
+  document.getElementById('editModal').showModal();
+}
+
+async function saveRig(e) {
+  e.preventDefault();
+  const payload = {
+    id: document.getElementById('f_id').value.trim(),
+    name: document.getElementById('f_name').value.trim(),
+    model: document.getElementById('f_model').value,
+    civ_address: document.getElementById('f_civ').value.trim(),
+    icom_host: document.getElementById('f_host').value.trim(),
+    icom_port: parseInt(document.getElementById('f_port').value, 10),
+    username: document.getElementById('f_user').value,
+    password: document.getElementById('f_pass').value,
+    tci_listen: document.getElementById('f_tci').value.trim(),
+    audio_sample_rate: parseInt(document.getElementById('f_rate').value, 10),
+    rx_gain: parseFloat(document.getElementById('f_rxgain').value),
+    tx_gain: parseFloat(document.getElementById('f_txgain').value),
+    max_tx_seconds: parseInt(document.getElementById('f_maxtx').value, 10),
+    enabled: document.getElementById('f_enabled').checked,
+    tx_buffer_ms: 100,
+    poll_interval_ms: 500
+  };
+  const res = await fetch('/api/rigs', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const errEl = document.getElementById('formErr');
+    errEl.textContent = data.error || '保存失败';
+    errEl.style.display = 'block';
+    return;
+  }
+  document.getElementById('editModal').close();
+  showToast('配置已保存，正在应用...');
+  refresh();
+}
+
+fetchAppInfo();
+refresh();
+setInterval(refresh, 750);
+</script>
+</body>
+</html>

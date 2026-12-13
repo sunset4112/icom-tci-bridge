@@ -1,0 +1,89 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"testing"
+
+	"icom-tci-bridge/internal/bridge"
+	"icom-tci-bridge/internal/config"
+)
+
+func TestWebAPIEndpoints(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := config.DefaultConfig()
+	cfg.WebListen = "127.0.0.1:0"
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	mgr := bridge.NewManager(cfg, cfgPath)
+	mgr.StartAll()
+	defer mgr.StopAll()
+
+	srv := NewServer("127.0.0.1:0", mgr)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	base := "http://" + srv.Addr()
+
+	// /api/health
+	res, err := http.Get(base + "/api/health")
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("health failed: err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	// /api/app
+	res, err = http.Get(base + "/api/app")
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("app failed: err=%v", err)
+	}
+	var appInfo map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&appInfo)
+	_ = res.Body.Close()
+	if appInfo["config_path"] != cfgPath {
+		t.Fatalf("unexpected config_path: %v", appInfo["config_path"])
+	}
+
+	// /api/status
+	res, err = http.Get(base + "/api/status")
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("status failed: err=%v", err)
+	}
+	var st struct {
+		Rigs []bridge.RigStatus `json:"rigs"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&st)
+	_ = res.Body.Close()
+	if len(st.Rigs) != 2 {
+		t.Fatalf("expected 2 rigs, got %d", len(st.Rigs))
+	}
+
+	// /api/rigs/ic7300mk2/gains
+	body := bytes.NewBufferString(`{"rx_gain":1.5,"tx_gain":0.8}`)
+	res, err = http.Post(base+"/api/rigs/ic7300mk2/gains", "application/json", body)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("gains failed: err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	updated, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if updated.Rigs[0].RXGain != 1.5 || updated.Rigs[0].TXGain != 0.8 {
+		t.Fatalf("gains not persisted: %+v", updated.Rigs[0])
+	}
+
+	// /api/ptt-off-all
+	res, err = http.Post(base+"/api/ptt-off-all", "application/json", nil)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("ptt-off-all failed: err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+}

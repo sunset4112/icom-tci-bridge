@@ -1,0 +1,41 @@
+{
+  "web_listen": "127.0.0.1:8080",
+  "rigs": [
+    {
+      "id": "ic7300mk2",
+      "name": "IC-7300MK2",
+      "model": "IC-7300MK2",
+      "enabled": true,
+      "icom_host": "192.168.1.100",
+      "icom_port": 50001,
+      "username": "user",
+      "password": "password",
+      "civ_address": "0xB6",
+      "audio_sample_rate": 48000,
+      "tx_buffer_ms": 100,
+      "rx_gain": 1.0,
+      "tx_gain": 1.0,
+      "tci_listen": "127.0.0.1:40001",
+      "max_tx_seconds": 180,
+      "poll_interval_ms": 500
+    },
+    {
+      "id": "ic705",
+      "name": "IC-705",
+      "model": "IC-705",
+      "enabled": true,
+      "icom_host": "192.168.1.101",
+      "icom_port": 50001,
+      "username": "user",
+      "password": "password",
+      "civ_address": "0xA4",
+      "audio_sample_rate": 48000,
+      "tx_buffer_ms": 100,
+      "rx_gain": 1.0,
+      "tx_gain": 1.0,
+      "tci_listen": "127.0.0.1:40002",
+      "max_tx_seconds": 180,
+      "poll_interval_ms": 500
+    }
+  ]
+}
