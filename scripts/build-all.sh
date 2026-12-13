@@ -10,7 +10,7 @@ bash scripts/build-windows.sh
 
 echo ""
 echo "=== Build Summary ==="
-ls -lh dist/基阳桥接器-macOS.dmg dist/基阳桥接器-Windows-x64-Setup.exe dist/基阳桥接器-Windows-x64.zip dist/Windows/基阳桥接器.exe
+ls -lh dist/基阳桥接器-macOS.dmg dist/基阳桥接器-Windows-x64.exe dist/基阳桥接器-Windows-x64-Setup.exe dist/Windows/基阳桥接器.exe
 du -sh dist/macOS/基阳桥接器.app
 echo ""
 bash scripts/share-commands.sh

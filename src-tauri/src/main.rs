@@ -25,6 +25,9 @@ impl CoreState {
     }
 }
 
+#[cfg(target_os = "windows")]
+const EMBEDDED_WIN_CORE: &[u8] = include_bytes!("../embedded/icom-tci-bridge-core.exe");
+
 fn find_sidecar_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
@@ -47,6 +50,7 @@ fn find_sidecar_path() -> Option<PathBuf> {
         if sibling.is_file() {
             return Some(sibling);
         }
+        return extract_embedded_win_core();
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -57,6 +61,34 @@ fn find_sidecar_path() -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn extract_embedded_win_core() -> Option<PathBuf> {
+    let base_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("ICOM-TCI-Bridge").join("bin"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ICOM-TCI-Bridge"));
+
+    let _ = std::fs::create_dir_all(&base_dir);
+    let primary = base_dir.join(format!("icom-tci-bridge-core-v{}.exe", env!("CARGO_PKG_VERSION")));
+    if let Ok(meta) = std::fs::metadata(&primary) {
+        if meta.len() == EMBEDDED_WIN_CORE.len() as u64 {
+            return Some(primary);
+        }
+    }
+    if std::fs::write(&primary, EMBEDDED_WIN_CORE).is_ok() {
+        return Some(primary);
+    }
+
+    let fallback = std::env::temp_dir().join(format!(
+        "icom-tci-bridge-core-{}.exe",
+        std::process::id()
+    ));
+    if std::fs::write(&fallback, EMBEDDED_WIN_CORE).is_ok() {
+        return Some(fallback);
+    }
     None
 }
 
@@ -106,7 +138,22 @@ fn start_core(app: &AppHandle) {
     };
 
     let mut cmd = Command::new(&sidecar);
-    cmd.args(["-web", "127.0.0.1:0", "-print-addr"])
+    let mut args: Vec<String> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let portable_cfg = exe_dir.join("config.json");
+            if portable_cfg.is_file() {
+                args.push("-config".to_string());
+                args.push(portable_cfg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    args.extend([
+        "-web".to_string(),
+        "127.0.0.1:0".to_string(),
+        "-print-addr".to_string(),
+    ]);
+    cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 

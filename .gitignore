@@ -2,5 +2,6 @@
 /icom-tci-bridge
 /config.json
 /src-tauri/target/
+/src-tauri/embedded/
 .DS_Store
 *.swp

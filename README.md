@@ -10,9 +10,9 @@
 - **macOS 磁盘映像（`.dmg`）**：`dist/基阳桥接器-macOS.dmg`（内含 `基阳桥接器.app`、`/Applications` 快捷拖放链接与首次打开说明）
   - 基于 Tauri v2 + macOS 原生 `WKWebView` 与顶部菜单栏托盘图标；关闭窗口后台驻留，退出时自动释放 PTT 并注销电台会话。
   - 默认配置路径：`~/Library/Application Support/ICOM-TCI-Bridge/config.json`。
-- **Windows 安装版与绿色版**：
+- **Windows 单文件绿色版 & 安装版**：
+  - 单文件绿色版：`dist/基阳桥接器-Windows-x64.exe`（亦即 `dist/Windows/基阳桥接器.exe`，已将后台核心内嵌为单个 `.exe`，无需任何附属文件，直接双击运行）
   - 安装版：`dist/基阳桥接器-Windows-x64-Setup.exe`（NSIS 安装程序，含桌面与开始菜单快捷方式及卸载程序）
-  - 绿色免安装版：`dist/基阳桥接器-Windows-x64.zip`（解压后确保 `基阳桥接器.exe` 与 `icom-tci-bridge-core.exe` 在同一目录即可运行）
   - 基于 Tauri v2 + Windows 原生 WebView2 与系统托盘图标；默认配置路径：`%AppData%\ICOM-TCI-Bridge\config.json`（同目录放 `config.json` 可启用便携模式）。
 
 ---
@@ -35,8 +35,8 @@ xattr -cr ~/Downloads/基阳桥接器-macOS.dmg && open ~/Downloads/基阳桥接
 ```
 
 ### 2. 发给其他 Windows 用户
-- 安装版运行 `基阳桥接器-Windows-x64-Setup.exe`，如遇 SmartScreen 提示点击「更多信息 → 仍要运行」。
-- 绿色版解压 `基阳桥接器-Windows-x64.zip` 后保持 `基阳桥接器.exe` 与 `icom-tci-bridge-core.exe` 同目录运行。
+- 单文件绿色版：直接发送 `基阳桥接器-Windows-x64.exe`（或 `基阳桥接器.exe`），单个文件即可双击直接运行，如遇 SmartScreen 提示点击「更多信息 → 仍要运行」。
+- 安装版：运行 `基阳桥接器-Windows-x64-Setup.exe`。
 - 若老版本 Windows 10 缺少 Edge WebView2 运行时，可在终端运行：
   ```powershell
   winget install Microsoft.EdgeWebView2Runtime

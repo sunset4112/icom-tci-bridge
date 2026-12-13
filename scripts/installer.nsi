@@ -14,7 +14,6 @@ Page instfiles
 Section "Main"
   SetOutPath "$INSTDIR"
   File "../dist/Windows/基阳桥接器.exe"
-  File "../dist/Windows/icom-tci-bridge-core.exe"
   File "../dist/Windows/config.example.json"
   File "../dist/Windows/使用说明.txt"
 
@@ -33,7 +32,6 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\基阳桥接器"
 
   Delete "$INSTDIR\基阳桥接器.exe"
-  Delete "$INSTDIR\icom-tci-bridge-core.exe"
   Delete "$INSTDIR\config.example.json"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\Uninstall.exe"
