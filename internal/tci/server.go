@@ -222,7 +222,7 @@ func (s *Server) UpdateState(next TransceiverState) {
 	}
 
 	if len(msgs) > 0 {
-		s.broadcastText(strings.Join(msgs, ""))
+		s.broadcastCommands(msgs...)
 	}
 }
 
@@ -244,8 +244,8 @@ func (s *Server) PushRXAudio(mono []float32, inSampleRate int) {
 	}
 }
 
-func (s *Server) broadcastText(msg string) {
-	if msg == "" {
+func (s *Server) broadcastCommands(cmds ...string) {
+	if len(cmds) == 0 {
 		return
 	}
 	s.clientsMu.Lock()
@@ -255,9 +255,14 @@ func (s *Server) broadcastText(msg string) {
 	}
 	s.clientsMu.Unlock()
 
-	b := []byte(msg)
-	for _, cl := range snapshot {
-		_ = cl.conn.WriteText(b)
+	for _, cmd := range cmds {
+		if cmd == "" {
+			continue
+		}
+		b := []byte(cmd)
+		for _, cl := range snapshot {
+			_ = cl.conn.WriteText(b)
+		}
 	}
 }
 
@@ -387,14 +392,14 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					}
 					split := s.state.Split
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("vfo:0,%d,%d;", ch, hz))
+					s.broadcastCommands(fmt.Sprintf("vfo:0,%d,%d;", ch, hz))
 					if ch == 0 {
-						s.broadcastText(fmt.Sprintf("dds:0,%d;", hz))
+						s.broadcastCommands(fmt.Sprintf("dds:0,%d;", hz))
 						if !split {
-							s.broadcastText(fmt.Sprintf("tx_frequency:%d;", hz))
+							s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
 						}
 					} else if split {
-						s.broadcastText(fmt.Sprintf("tx_frequency:%d;", hz))
+						s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
 					}
 				}
 			}
@@ -417,7 +422,10 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					s.stateMu.Lock()
 					s.state.VFOA = hz
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("dds:0,%d;vfo:0,0,%d;", hz, hz))
+					s.broadcastCommands(
+						fmt.Sprintf("dds:0,%d;", hz),
+						fmt.Sprintf("vfo:0,0,%d;", hz),
+					)
 				}
 			}
 		} else {
@@ -435,7 +443,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					s.stateMu.Lock()
 					s.state.Mode = mod
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("modulation:0,%s;", mod))
+					s.broadcastCommands(fmt.Sprintf("modulation:0,%s;", mod))
 				}
 			}
 		} else {
@@ -457,7 +465,10 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 						txFreq = s.state.VFOB
 					}
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("split_enable:0,%t;tx_frequency:%d;", on, txFreq))
+					s.broadcastCommands(
+						fmt.Sprintf("split_enable:0,%t;", on),
+						fmt.Sprintf("tx_frequency:%d;", txFreq),
+					)
 				}
 			}
 		} else {
@@ -470,20 +481,31 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 	case "trx":
 		if len(cmd.Args) >= 2 {
 			on := parseBoolArg(cmd.Args[1])
-			useTCI := len(cmd.Args) < 3 || !strings.EqualFold(cmd.Args[2], "mic")
+			explicitTCI := len(cmd.Args) >= 3 && strings.EqualFold(cmd.Args[2], "tci")
 			if s.handler != nil {
+				s.handler.OnLog(fmt.Sprintf("TCI cmd: %s", cmd.Raw))
+				s.stateMu.RLock()
+				beforePTT := s.state.PTT
+				s.stateMu.RUnlock()
 				if err := s.handler.OnSetPTT(on); err == nil {
 					s.stateMu.Lock()
+					changedAfter := s.state.PTT != on
 					s.state.PTT = on
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("trx:0,%t;", on))
-					if on && useTCI {
+					if changedAfter {
+						s.broadcastCommands(fmt.Sprintf("trx:0,%t;", on))
+					} else if beforePTT == on {
+						_ = cl.conn.WriteText([]byte(fmt.Sprintf("trx:0,%t;", on)))
+					}
+					if on && (explicitTCI || cl.isAudioStarted()) {
 						cl.setTX(true)
 						cl.startTXChrono()
 					} else {
 						cl.setTX(false)
 						cl.stopTXChrono()
 					}
+				} else {
+					s.handler.OnLog(fmt.Sprintf("TCI trx(%t) error: %v", on, err))
 				}
 			}
 		} else {
@@ -502,7 +524,10 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					s.state.Tune = on
 					s.state.PTT = on
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("tune:0,%t;trx:0,%t;", on, on))
+					s.broadcastCommands(
+						fmt.Sprintf("tune:0,%t;", on),
+						fmt.Sprintf("trx:0,%t;", on),
+					)
 				}
 			}
 		}
@@ -520,7 +545,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					s.stateMu.Lock()
 					s.state.Drive = pct
 					s.stateMu.Unlock()
-					s.broadcastText(fmt.Sprintf("drive:0,%d;", pct))
+					s.broadcastCommands(fmt.Sprintf("drive:0,%d;", pct))
 				}
 			}
 		} else {
@@ -600,6 +625,9 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		cl.audioStarted = true
 		cl.rxBuf = nil
 		cl.mu.Unlock()
+		if s.handler != nil {
+			s.handler.OnLog("TCI cmd: audio_start:0;")
+		}
 		_ = cl.conn.WriteText([]byte("audio_start:0;"))
 
 	case "audio_stop":
@@ -607,6 +635,9 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		cl.audioStarted = false
 		cl.rxBuf = nil
 		cl.mu.Unlock()
+		if s.handler != nil {
+			s.handler.OnLog("TCI cmd: audio_stop:0;")
+		}
 		_ = cl.conn.WriteText([]byte("audio_stop:0;"))
 
 	case "rx_smeter":
@@ -728,6 +759,13 @@ func (cl *tciClient) pushRXAudio(mono []float32, inRate int) {
 			return
 		}
 	}
+}
+
+func (cl *tciClient) isAudioStarted() bool {
+	cl.mu.Lock()
+	v := cl.audioStarted
+	cl.mu.Unlock()
+	return v
 }
 
 func (cl *tciClient) setTX(v bool) {

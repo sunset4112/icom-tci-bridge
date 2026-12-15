@@ -63,9 +63,10 @@ type Client struct {
 	capCh    chan RadioInfo
 	statusCh chan StatusResponse
 
-	// CI-V framing & pending waiter
+	// CI-V framing & serialized request/waiter
 	civBufMu   sync.Mutex
 	civBuf     []byte
+	civReqMu   sync.Mutex
 	waitMu     sync.Mutex
 	waiters    []*civWaiter
 	useLegacy  atomic.Bool // fallback from 0x25/0x26 to 0x03/0x04/0x05/0x06/0x1A06
@@ -566,6 +567,9 @@ func (c *Client) sendCIVRaw(frame []byte) error {
 }
 
 func (c *Client) sendCIVAndWait(ctx context.Context, cmd byte, data ...byte) ([]byte, error) {
+	c.civReqMu.Lock()
+	defer c.civReqMu.Unlock()
+
 	to := byte(c.civAddr.Load())
 	frame := BuildCIVFrame(to, ControllerAddr, cmd, data...)
 
@@ -642,7 +646,9 @@ func (c *Client) SetVFO(ctx context.Context, ch int, hz uint64) error {
 			return nil
 		}
 		if err == nil && len(resp) >= 6 && resp[4] == CIVNak {
-			c.useLegacy.Store(true)
+			if !c.State().PTT {
+				c.useLegacy.Store(true)
+			}
 		} else if err != nil {
 			return err
 		}
@@ -683,7 +689,9 @@ func (c *Client) SetMode(ctx context.Context, tciMode string) error {
 			return nil
 		}
 		if err == nil && len(resp) >= 6 && resp[4] == CIVNak {
-			c.useLegacy.Store(true)
+			if !c.State().PTT {
+				c.useLegacy.Store(true)
+			}
 		} else if err != nil {
 			return err
 		}
@@ -729,9 +737,11 @@ func (c *Client) SetPTT(ctx context.Context, on bool) error {
 	}
 	resp, err := c.sendCIVAndWait(ctx, 0x1C, 0x00, val)
 	if err != nil {
+		c.logf("CI-V SetPTT(%t) error: %v", on, err)
 		return err
 	}
 	if len(resp) >= 6 && resp[4] == CIVNak {
+		c.logf("CI-V SetPTT(%t) rejected (NAK)", on)
 		return errors.New("radio rejected PTT command")
 	}
 	c.updateState(func(s *RadioState) { s.PTT = on })
@@ -779,13 +789,14 @@ func (c *Client) SendTXAudio(pcm16LE []byte) error {
 }
 
 // PollOnce queries VFO A, VFO B, Mode, Split, PTT, Drive, and S-Meter from the radio.
+// Polling is skipped while transmitting (PTT == true) so CI-V traffic never interferes with TX.
 func (c *Client) PollOnce(ctx context.Context) {
-	if c.closed.Load() {
+	if c.closed.Load() || c.State().PTT {
 		return
 	}
 	if !c.useLegacy.Load() {
 		resp, err := c.sendCIVAndWait(ctx, 0x25, 0x00)
-		if err == nil && len(resp) >= 6 && resp[4] == CIVNak {
+		if err == nil && len(resp) >= 6 && resp[4] == CIVNak && !c.State().PTT {
 			c.useLegacy.Store(true)
 		}
 		if !c.useLegacy.Load() {
@@ -828,9 +839,11 @@ func (c *Client) tokenRenewLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			inner := uint16(c.innerSeq.Add(1))
-			_ = c.ctrlStream.SendTracked(func(seq uint16, sentID, rcvdID uint32) []byte {
+			if err := c.ctrlStream.SendTracked(func(seq uint16, sentID, rcvdID uint32) []byte {
 				return BuildTokenPacket(seq, sentID, rcvdID, TokenRenew, inner, c.tokRequest, c.token)
-			})
+			}); err != nil {
+				c.logf("Token renew error: %v", err)
+			}
 		}
 	}
 }

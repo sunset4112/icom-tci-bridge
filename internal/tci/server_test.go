@@ -212,3 +212,100 @@ func TestTCIServerCommandsAndAudio(t *testing.T) {
 		t.Fatalf("expected OnTXClientDisconnect and PTT=false, got disconned=%v ptt=%v", disconned, ptt)
 	}
 }
+
+func TestTCITestPTTWithoutAudioAndSingleFrameBroadcast(t *testing.T) {
+	h := &mockHandler{}
+	srv := NewServer(ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		ICOMSampleRate: 16000,
+		InitialState: TransceiverState{
+			DeviceName: "IC-705",
+			VFOA:       14074000,
+			VFOB:       14074000,
+			Mode:       "DIGU",
+		},
+	}, h)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Close()
+
+	cl, err := ws.Dial(srv.Addr(), "/")
+	if err != nil {
+		t.Fatalf("ws.Dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	for i := 0; i < 64; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read snapshot failed: %v", err)
+		}
+		if op == ws.OpText && strings.Contains(string(msg), "ready;") {
+			break
+		}
+	}
+
+	// Send Test PTT without audio_start and without ",tci"
+	if err := cl.WriteText([]byte("trx:0,true;")); err != nil {
+		t.Fatalf("write trx true: %v", err)
+	}
+
+	gotTrxTrue := false
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if op == ws.OpBinary {
+			t.Fatalf("unexpected binary TX_CHRONO frame during Test PTT without audio_start")
+		}
+		if op == ws.OpText {
+			if strings.Count(string(msg), ";") != 1 {
+				t.Fatalf("expected single command per text frame, got %q", string(msg))
+			}
+			if string(msg) == "trx:0,true;" {
+				gotTrxTrue = true
+				break
+			}
+		}
+	}
+	if !gotTrxTrue {
+		t.Fatal("did not receive trx:0,true;")
+	}
+
+	// Also verify UpdateState emits one command per text frame
+	srv.UpdateState(TransceiverState{
+		DeviceName: "IC-705",
+		VFOA:       7074000,
+		VFOB:       7074000,
+		Mode:       "DIGU",
+		PTT:        true,
+		SMeterDBm:  -73,
+	})
+	for i := 0; i < 4; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read update failed: %v", err)
+		}
+		if op != ws.OpText || strings.Count(string(msg), ";") != 1 {
+			t.Fatalf("expected single command text frame, got op=%d msg=%q", op, string(msg))
+		}
+	}
+
+	// Release Test PTT and verify connection remains healthy
+	if err := cl.WriteText([]byte("trx:0,false;")); err != nil {
+		t.Fatalf("write trx false: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read trx false failed: %v", err)
+		}
+		if op == ws.OpText && string(msg) == "trx:0,false;" {
+			return
+		}
+	}
+	t.Fatal("did not receive trx:0,false;")
+}

@@ -120,7 +120,7 @@ func DefaultConfig() Config {
 				Username:        "user",
 				Password:        "password",
 				CIVAddress:      "0xA4",
-				AudioSampleRate: 48000,
+				AudioSampleRate: 16000,
 				TXBufferMs:      100,
 				RXGain:          1.0,
 				TXGain:          1.0,
@@ -193,6 +193,9 @@ func (r *RigConfig) ApplyDefaults() {
 func (r *RigConfig) Validate() error {
 	if strings.TrimSpace(r.ID) == "" {
 		return errors.New("rig id cannot be empty")
+	}
+	if strings.ContainsRune(r.ID, '/') {
+		return fmt.Errorf("rig id %q cannot contain '/'", r.ID)
 	}
 	if strings.TrimSpace(r.TCIListen) == "" {
 		return fmt.Errorf("rig %s: tci_listen cannot be empty", r.ID)

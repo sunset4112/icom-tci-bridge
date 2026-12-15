@@ -573,3 +573,140 @@ func TestDualRigEndToEndBridge(t *testing.T) {
 		t.Fatal("expected mk2 PTT to be released automatically when TCI client disconnected")
 	}
 }
+
+func TestIC705TestPTTAndResampledTX(t *testing.T) {
+	ic705 := startMockIcomRadio(t, "IC-705", 0xA4, "ham", "pass705", 14074000)
+	defer ic705.close()
+
+	cfg := config.Config{
+		WebListen: "127.0.0.1:0",
+		Rigs: []config.RigConfig{
+			{
+				ID:              "ic705",
+				Name:            "IC-705",
+				Model:           "IC-705",
+				Enabled:         true,
+				IcomHost:        "127.0.0.1",
+				IcomPort:        ic705.ctrlPort,
+				Username:        "ham",
+				Password:        "pass705",
+				CIVAddress:      "0xA4",
+				AudioSampleRate: 16000,
+				TXBufferMs:      100,
+				RXGain:          1.0,
+				TXGain:          1.0,
+				TCIListen:       "127.0.0.1:0",
+				MaxTXSeconds:    180,
+				PollIntervalMs:  200,
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, "")
+	mgr.StartAll()
+	defer mgr.StopAll()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sts := mgr.Statuses()
+		if len(sts) == 1 && sts[0].Connected {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	sts := mgr.Statuses()
+	if !sts[0].Connected {
+		t.Fatalf("ic705 failed to connect: %+v", sts)
+	}
+
+	cl, err := ws.Dial(sts[0].TCIListen, "/")
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	for i := 0; i < 64; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read snapshot: %v", err)
+		}
+		if op == ws.OpText && strings.Contains(string(msg), "ready;") {
+			break
+		}
+	}
+
+	// 1. Test PTT (trx:0,true; then trx:0,false;) without audio_start
+	if err := cl.WriteText([]byte("trx:0,true;")); err != nil {
+		t.Fatalf("write trx true: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	ic705.mu.Lock()
+	pttOn := ic705.ptt
+	txRxBeforeAudio := ic705.txAudioRx
+	ic705.mu.Unlock()
+	if !pttOn {
+		t.Fatal("expected ic705 PTT=true during Test PTT")
+	}
+	if txRxBeforeAudio != 0 {
+		t.Fatalf("expected 0 TX audio samples sent during Test PTT without TCI audio, got %d", txRxBeforeAudio)
+	}
+
+	if err := cl.WriteText([]byte("trx:0,false;")); err != nil {
+		t.Fatalf("write trx false: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	sts = mgr.Statuses()
+	if !sts[0].Connected || sts[0].PTT {
+		t.Fatalf("expected ic705 to remain connected with PTT=false after Test PTT, got %+v", sts[0])
+	}
+
+	// 2. Full FT8 TX with 48 kHz TCI audio resampled to 16 kHz ICOM stream
+	if err := cl.WriteText([]byte("audio_start:0;trx:0,true,tci;")); err != nil {
+		t.Fatalf("write audio_start + trx: %v", err)
+	}
+
+	sentTX := false
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read tx_chrono: %v", err)
+		}
+		if op == ws.OpBinary {
+			hdr, herr := tci.ParseStreamHeader(msg)
+			if herr == nil && hdr.Type == tci.StreamTXChrono {
+				frames := int(hdr.Length / hdr.Channels)
+				mono := make([]float32, frames)
+				for i := range mono {
+					mono[i] = float32(0.3 * math.Sin(2*math.Pi*1200.0*float64(i)/48000.0))
+				}
+				payload := audio.EncodeTCIPCM(mono, hdr.Format, hdr.Channels, 1.0)
+				txHdr := tci.StreamHeader{
+					Receiver:   0,
+					SampleRate: hdr.SampleRate,
+					Format:     hdr.Format,
+					Length:     hdr.Length,
+					Type:       tci.StreamTXAudio,
+					Channels:   hdr.Channels,
+					Count:      1,
+				}
+				_ = cl.WriteBinary(append(txHdr.Marshal(), payload...))
+				sentTX = true
+				break
+			}
+		}
+	}
+	if !sentTX {
+		t.Fatal("did not receive TX_CHRONO for IC-705")
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	ic705.mu.Lock()
+	txSamples := ic705.txAudioRx
+	ic705.mu.Unlock()
+	if txSamples == 0 {
+		t.Fatal("expected resampled 16 kHz TX audio samples delivered to mock IC-705")
+	}
+}

@@ -29,7 +29,7 @@
       "username": "user",
       "password": "password",
       "civ_address": "0xA4",
-      "audio_sample_rate": 48000,
+      "audio_sample_rate": 16000,
       "tx_buffer_ms": 100,
       "rx_gain": 1.0,
       "tx_gain": 1.0,

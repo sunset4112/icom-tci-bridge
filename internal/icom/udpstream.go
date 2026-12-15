@@ -25,7 +25,8 @@ type UDPStream struct {
 
 	seqMu      sync.Mutex
 	nextSeq    uint16
-	sentCache  [256]cachedPkt
+	sentCache  [1024]cachedPkt
+	writeMu    sync.Mutex
 	lastSentAt atomic.Int64 // unix nano
 
 	onPacket func(pkt []byte)
@@ -182,10 +183,10 @@ func (s *UDPStream) SendTracked(buildFn func(seq uint16, sentID, rcvdID uint32) 
 		s.nextSeq = 1
 	}
 	pkt := buildFn(seq, s.localID, s.remoteID.Load())
-	// Store copy in 256-slot retransmit ring
+	// Store copy in 1024-slot retransmit ring
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)
-	s.sentCache[seq%256] = cachedPkt{seq: seq, data: cp}
+	s.sentCache[seq%1024] = cachedPkt{seq: seq, data: cp}
 	s.seqMu.Unlock()
 
 	return s.writeRaw(pkt)
@@ -200,7 +201,9 @@ func (s *UDPStream) writeRaw(pkt []byte) error {
 	if s.closed.Load() || s.remote == nil {
 		return net.ErrClosed
 	}
+	s.writeMu.Lock()
 	_, err := s.conn.WriteToUDP(pkt, s.remote)
+	s.writeMu.Unlock()
 	if err == nil {
 		s.lastSentAt.Store(time.Now().UnixNano())
 	}
@@ -264,7 +267,7 @@ func (s *UDPStream) readLoop(ctx context.Context) {
 			s.handleRetransmit(h, pkt)
 		case PktDisconnect:
 			if s.onError != nil {
-				s.onError(fmt.Errorf("%s received disconnect from radio", s.name))
+				s.onError(fmt.Errorf("%s received disconnect from radio (remoteID=0x%08X)", s.name, s.remoteID.Load()))
 			}
 			return
 		case PktData:
@@ -281,7 +284,7 @@ func (s *UDPStream) handleRetransmit(h Header, pkt []byte) {
 			return
 		}
 		s.seqMu.Lock()
-		entry := s.sentCache[seq%256]
+		entry := s.sentCache[seq%1024]
 		s.seqMu.Unlock()
 		if entry.seq == seq && len(entry.data) > 0 {
 			_ = s.writeRaw(entry.data)
@@ -304,6 +307,14 @@ func (s *UDPStream) handleRetransmit(h Header, pkt []byte) {
 
 func (s *UDPStream) keepAliveLoop(ctx context.Context) {
 	defer s.wg.Done()
+
+	// Wait for handshake (IAR) before starting ping/idle traffic
+	select {
+	case <-s.gotIAR:
+	case <-ctx.Done():
+		return
+	}
+
 	pingTicker := time.NewTicker(500 * time.Millisecond)
 	idleTicker := time.NewTicker(100 * time.Millisecond)
 	defer pingTicker.Stop()
@@ -342,7 +353,9 @@ func (s *UDPStream) Disconnect() {
 	}
 	if s.remote != nil && s.remoteID.Load() != 0 {
 		pkt := BuildControlPacket(PktDisconnect, 0, s.localID, s.remoteID.Load())
+		s.writeMu.Lock()
 		_, _ = s.conn.WriteToUDP(pkt, s.remote)
+		s.writeMu.Unlock()
 	}
 	if s.cancel != nil {
 		s.cancel()

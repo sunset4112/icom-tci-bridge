@@ -58,8 +58,9 @@ type RigBridge struct {
 	clientMu sync.RWMutex
 	client   *icom.Client
 
-	pttActive  atomic.Bool
-	pttStartNs atomic.Int64
+	pttActive     atomic.Bool
+	txAudioActive atomic.Bool
+	pttStartNs    atomic.Int64
 	rxGainBit  atomic.Uint64
 	txGainBit  atomic.Uint64
 	rxLevelBit atomic.Uint64
@@ -165,6 +166,7 @@ func (b *RigBridge) TCIAddr() string {
 // ReleasePTT forces immediate transmitter release.
 func (b *RigBridge) ReleasePTT() error {
 	b.pttActive.Store(false)
+	b.txAudioActive.Store(false)
 	b.pttStartNs.Store(0)
 	b.txRing.Clear()
 	b.txLevelBit.Store(math.Float64bits(-96.0))
@@ -370,6 +372,7 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 			b.setError(err.Error())
 			b.addLog(fmt.Sprintf("Connection lost: %v", err))
 			b.pttActive.Store(false)
+			b.txAudioActive.Store(false)
 			b.txRing.Clear()
 			b.clientMu.Lock()
 			b.client = nil
@@ -386,13 +389,13 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 
 func (b *RigBridge) txPacerLoop(ctx context.Context) {
 	defer b.wg.Done()
-	// 10 ms pacing interval -> sampleRate / 100 samples per packet
-	ticker := time.NewTicker(10 * time.Millisecond)
+	// 20 ms pacing interval matching ICOM RS-BA1 audio cadence -> sampleRate / 50 samples per tick
+	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 
-	chunkSamples := b.cfg.AudioSampleRate / 100
-	if chunkSamples < 80 {
-		chunkSamples = 80
+	chunkSamples := b.cfg.AudioSampleRate / 50
+	if chunkSamples < 160 {
+		chunkSamples = 160
 	}
 	buf := make([]float32, chunkSamples)
 
@@ -401,7 +404,7 @@ func (b *RigBridge) txPacerLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !b.pttActive.Load() {
+			if !b.pttActive.Load() || !b.txAudioActive.Load() {
 				continue
 			}
 			cl := b.getClient()
@@ -565,10 +568,12 @@ func (b *RigBridge) OnSetPTT(on bool) error {
 	}
 	if on {
 		b.txRing.Clear()
+		b.txAudioActive.Store(false)
 		b.pttStartNs.Store(time.Now().UnixNano())
 		b.pttActive.Store(true)
 	} else {
 		b.pttActive.Store(false)
+		b.txAudioActive.Store(false)
 		b.pttStartNs.Store(0)
 		b.txRing.Clear()
 		b.txLevelBit.Store(math.Float64bits(-96.0))
@@ -578,6 +583,7 @@ func (b *RigBridge) OnSetPTT(on bool) error {
 	err := cl.SetPTT(ctx, on)
 	if err != nil && on {
 		b.pttActive.Store(false)
+		b.txAudioActive.Store(false)
 	}
 	return err
 }
@@ -597,6 +603,7 @@ func (b *RigBridge) OnTXAudio(mono []float32) {
 		return
 	}
 	b.txRing.Write(mono)
+	b.txAudioActive.Store(true)
 }
 
 func (b *RigBridge) OnTXClientDisconnect() {

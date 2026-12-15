@@ -386,6 +386,27 @@
   </div>
 </dialog>
 
+<dialog id="confirmModal">
+  <h3 style="margin:0 0 8px;color:#fca5a5">确认删除电台配置</h3>
+  <p id="confirmMsg" style="margin:0;font-size:13px;color:var(--muted)"></p>
+  <div class="modal-actions">
+    <button type="button" class="btn" onclick="document.getElementById('confirmModal').close()">取消</button>
+    <button type="button" id="confirmDeleteBtn" class="btn btn-danger">确认删除</button>
+  </div>
+</dialog>
+
+<dialog id="vfoModal">
+  <form method="dialog" onsubmit="submitVFO(event)">
+    <h3 id="vfoModalTitle" style="margin:0 0 8px;color:var(--accent)">输入 VFO 频率</h3>
+    <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">支持 MHz（如 14.074）、kHz（如 7074）或 Hz（如 14074000）</p>
+    <input id="vfoInput" style="width:100%" required>
+    <div class="modal-actions">
+      <button type="button" class="btn" onclick="document.getElementById('vfoModal').close()">取消</button>
+      <button type="submit" class="btn btn-primary">调频</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -638,16 +659,31 @@ async function tuneBand(id, hz) {
   showToast(`已切换至 ${(hz / 1e6).toFixed(3)} MHz DIGU`);
 }
 
+let pendingVFO = null;
+
 function promptVFO(id, ch, currentHz) {
+  pendingVFO = { id, ch };
   const curMHz = currentHz ? (currentHz / 1e6).toFixed(6) : '14.074000';
-  const val = prompt(`输入 VFO ${ch === 0 ? 'A' : 'B'} 频率（支持 MHz 如 14.074 或 kHz 如 7074）：`, curMHz);
-  if (val === null) return;
-  const hz = parseFreqInput(val);
+  document.getElementById('vfoModalTitle').textContent = `输入 VFO ${ch === 0 ? 'A' : 'B'} 频率`;
+  const input = document.getElementById('vfoInput');
+  input.value = curMHz;
+  document.getElementById('vfoModal').showModal();
+  input.focus();
+  input.select();
+}
+
+function submitVFO(e) {
+  e.preventDefault();
+  if (!pendingVFO) return;
+  const hz = parseFreqInput(document.getElementById('vfoInput').value);
   if (!hz) {
     showToast('无效频率格式');
     return;
   }
-  setCAT(id, ch === 0 ? { vfo_a: hz } : { vfo_b: hz });
+  const target = pendingVFO;
+  pendingVFO = null;
+  document.getElementById('vfoModal').close();
+  setCAT(target.id, target.ch === 0 ? { vfo_a: hz } : { vfo_b: hz });
 }
 
 async function setGains(id, rxGain, txGain) {
@@ -679,16 +715,40 @@ async function pttOffAll() {
   refresh();
 }
 
-async function deleteRig(id) {
-  if (!confirm(`确定删除电台 ${id}？`)) return;
-  await fetch(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  refresh();
+let pendingDeleteId = null;
+
+function deleteRig(id) {
+  const r = cachedRigs.find(x => x.id === id);
+  const label = r ? `${r.name} (${r.id})` : id;
+  pendingDeleteId = id;
+  document.getElementById('confirmMsg').textContent = `确定删除电台「${label}」及其配置吗？删除后将立即停止该电台的 TCI 服务。`;
+  document.getElementById('confirmModal').showModal();
 }
+
+document.getElementById('confirmDeleteBtn').addEventListener('click', async () => {
+  if (!pendingDeleteId) return;
+  const id = pendingDeleteId;
+  pendingDeleteId = null;
+  document.getElementById('confirmModal').close();
+  const res = await fetch(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    showToast('删除失败: ' + (d.error || res.status));
+    return;
+  }
+  showToast('已删除电台: ' + id);
+  refresh();
+});
 
 function onModelChange() {
   const m = document.getElementById('f_model').value;
-  if (m === 'IC-7300MK2') document.getElementById('f_civ').value = '0xB6';
-  else if (m === 'IC-705') document.getElementById('f_civ').value = '0xA4';
+  if (m === 'IC-7300MK2') {
+    document.getElementById('f_civ').value = '0xB6';
+    document.getElementById('f_rate').value = '48000';
+  } else if (m === 'IC-705') {
+    document.getElementById('f_civ').value = '0xA4';
+    document.getElementById('f_rate').value = '16000';
+  }
 }
 
 function openAddModal() {

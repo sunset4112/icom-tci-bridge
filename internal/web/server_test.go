@@ -86,4 +86,39 @@ func TestWebAPIEndpoints(t *testing.T) {
 		t.Fatalf("ptt-off-all failed: err=%v res=%v", err, res)
 	}
 	_ = res.Body.Close()
+
+	// Add a new rig via POST /api/rigs, then DELETE /api/rigs/test-rig
+	addBody := bytes.NewBufferString(`{
+		"id": "test-rig",
+		"name": "Test Rig",
+		"model": "IC-705",
+		"enabled": false,
+		"icom_host": "192.168.1.200",
+		"icom_port": 50001,
+		"civ_address": "0xA4",
+		"audio_sample_rate": 16000,
+		"tci_listen": "127.0.0.1:40099"
+	}`)
+	res, err = http.Post(base+"/api/rigs", "application/json", addBody)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("add rig failed: err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	afterAdd, err := config.Load(cfgPath)
+	if err != nil || len(afterAdd.Rigs) != 3 {
+		t.Fatalf("expected 3 rigs after add, got %d (err=%v)", len(afterAdd.Rigs), err)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, base+"/api/rigs/test-rig", nil)
+	res, err = http.DefaultClient.Do(delReq)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("delete rig failed: err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	afterDel, err := config.Load(cfgPath)
+	if err != nil || len(afterDel.Rigs) != 2 {
+		t.Fatalf("expected 2 rigs after delete, got %d (err=%v)", len(afterDel.Rigs), err)
+	}
 }
