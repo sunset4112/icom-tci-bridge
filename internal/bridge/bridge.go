@@ -123,6 +123,7 @@ func (b *RigBridge) Start() error {
 	}
 	if err := b.tciSrv.Start(); err != nil {
 		b.setError(err.Error())
+		b.addLog(fmt.Sprintf("TCI server start failed: %v", err))
 		return err
 	}
 	b.addLog(fmt.Sprintf("TCI server listening on %s (model=%s, civ=0x%02X)", b.tciSrv.Addr(), b.cfg.Model, b.civAddr))
@@ -256,8 +257,8 @@ func (b *RigBridge) addLog(msg string) {
 	line := fmt.Sprintf("%s %s", time.Now().Format("15:04:05"), msg)
 	b.logMu.Lock()
 	b.logs = append(b.logs, line)
-	if len(b.logs) > 60 {
-		b.logs = b.logs[len(b.logs)-60:]
+	if len(b.logs) > 120 {
+		b.logs = b.logs[len(b.logs)-120:]
 	}
 	b.logMu.Unlock()
 }

@@ -69,8 +69,13 @@ type Client struct {
 	civReqMu   sync.Mutex
 	waitMu     sync.Mutex
 	waiters    []*civWaiter
-	useLegacy  atomic.Bool // fallback from 0x25/0x26 to 0x03/0x04/0x05/0x06/0x1A06
-	txAudioMu  sync.Mutex
+	useLegacy         atomic.Bool // fallback from 0x25/0x26 to 0x03/0x04/0x05/0x06/0x1A06
+	pollInFlight      atomic.Bool
+	vfobFailCount     atomic.Int32
+	vfobBackoffUntil  atomic.Int64
+	splitFailCount    atomic.Int32
+	splitBackoffUntil atomic.Int64
+	txAudioMu         sync.Mutex
 
 	stateMu sync.RWMutex
 	state   RadioState
@@ -484,14 +489,24 @@ func (c *Client) dispatchCIVFrame(frame []byte) {
 	case 0x00, 0x03: // Transceive or Read Selected Freq
 		if len(data) >= 5 {
 			if hz, err := DecodeFreqBCD(data[:5]); err == nil {
-				c.updateState(func(s *RadioState) { s.VFOA = hz })
+				c.updateState(func(s *RadioState) {
+					s.VFOA = hz
+					if s.VFOB == 0 {
+						s.VFOB = hz
+					}
+				})
 			}
 		}
 	case 0x25: // Selected / Unselected VFO freq
 		if len(data) >= 6 {
 			if hz, err := DecodeFreqBCD(data[1:6]); err == nil {
 				if data[0] == 0x00 {
-					c.updateState(func(s *RadioState) { s.VFOA = hz })
+					c.updateState(func(s *RadioState) {
+						s.VFOA = hz
+						if s.VFOB == 0 {
+							s.VFOB = hz
+						}
+					})
 				} else if data[0] == 0x01 {
 					c.updateState(func(s *RadioState) { s.VFOB = hz })
 				}
@@ -567,6 +582,10 @@ func (c *Client) sendCIVRaw(frame []byte) error {
 }
 
 func (c *Client) sendCIVAndWait(ctx context.Context, cmd byte, data ...byte) ([]byte, error) {
+	return c.sendCIVAndWaitTimeout(ctx, 800*time.Millisecond, cmd, data...)
+}
+
+func (c *Client) sendCIVAndWaitTimeout(ctx context.Context, timeout time.Duration, cmd byte, data ...byte) ([]byte, error) {
 	c.civReqMu.Lock()
 	defer c.civReqMu.Unlock()
 
@@ -602,10 +621,13 @@ func (c *Client) sendCIVAndWait(ctx context.Context, cmd byte, data ...byte) ([]
 		return nil, err
 	}
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case resp := <-w.ch:
 		return resp, nil
-	case <-time.After(800 * time.Millisecond):
+	case <-timer.C:
 		c.removeWaiter(w)
 		return nil, fmt.Errorf("civ cmd 0x%02X timeout", cmd)
 	case <-ctx.Done():
@@ -664,6 +686,8 @@ func (c *Client) SetVFO(ctx context.Context, ch int, hz uint64) error {
 			return errors.New("radio rejected frequency command")
 		}
 		c.updateState(func(s *RadioState) { s.VFOA = hz })
+	} else {
+		c.updateState(func(s *RadioState) { s.VFOB = hz })
 	}
 	return nil
 }
@@ -794,25 +818,53 @@ func (c *Client) PollOnce(ctx context.Context) {
 	if c.closed.Load() || c.State().PTT {
 		return
 	}
+	if !c.pollInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.pollInFlight.Store(false)
+
+	const pollTimeout = 300 * time.Millisecond
+	nowNs := time.Now().UnixNano()
+
 	if !c.useLegacy.Load() {
-		resp, err := c.sendCIVAndWait(ctx, 0x25, 0x00)
+		resp, err := c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x25, 0x00)
 		if err == nil && len(resp) >= 6 && resp[4] == CIVNak && !c.State().PTT {
 			c.useLegacy.Store(true)
 		}
 		if !c.useLegacy.Load() {
-			_, _ = c.sendCIVAndWait(ctx, 0x25, 0x01)
-			_, _ = c.sendCIVAndWait(ctx, 0x26, 0x00)
+			if nowNs >= c.vfobBackoffUntil.Load() {
+				bResp, bErr := c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x25, 0x01)
+				if bErr != nil || (len(bResp) >= 6 && bResp[4] == CIVNak) {
+					if c.vfobFailCount.Add(1) >= 3 {
+						c.vfobBackoffUntil.Store(time.Now().Add(10 * time.Second).UnixNano())
+						c.vfobFailCount.Store(0)
+					}
+				} else {
+					c.vfobFailCount.Store(0)
+				}
+			}
+			_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x26, 0x00)
 		}
 	}
 	if c.useLegacy.Load() {
-		_, _ = c.sendCIVAndWait(ctx, 0x03)
-		_, _ = c.sendCIVAndWait(ctx, 0x04)
-		_, _ = c.sendCIVAndWait(ctx, 0x1A, 0x06)
+		_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x03)
+		_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x04)
+		_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x1A, 0x06)
 	}
-	_, _ = c.sendCIVAndWait(ctx, 0x0F)
-	_, _ = c.sendCIVAndWait(ctx, 0x1C, 0x00)
-	_, _ = c.sendCIVAndWait(ctx, 0x14, 0x0A)
-	_, _ = c.sendCIVAndWait(ctx, 0x15, 0x02)
+	if nowNs >= c.splitBackoffUntil.Load() {
+		sResp, sErr := c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x0F)
+		if sErr != nil || (len(sResp) >= 6 && sResp[4] == CIVNak) {
+			if c.splitFailCount.Add(1) >= 3 {
+				c.splitBackoffUntil.Store(time.Now().Add(10 * time.Second).UnixNano())
+				c.splitFailCount.Store(0)
+			}
+		} else {
+			c.splitFailCount.Store(0)
+		}
+	}
+	_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x1C, 0x00)
+	_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x14, 0x0A)
+	_, _ = c.sendCIVAndWaitTimeout(ctx, pollTimeout, 0x15, 0x02)
 }
 
 func (c *Client) pollLoop(ctx context.Context) {

@@ -630,8 +630,14 @@ func TestIC705TestPTTAndResampledTX(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read snapshot: %v", err)
 		}
-		if op == ws.OpText && strings.Contains(string(msg), "ready;") {
-			break
+		if op == ws.OpText {
+			line := string(msg)
+			if line == "vfo:0,0,0;" || line == "vfo:0,1,0;" {
+				t.Fatalf("unexpected zero VFO in IC-705 snapshot: %q", line)
+			}
+			if strings.Contains(line, "ready;") {
+				break
+			}
 		}
 	}
 

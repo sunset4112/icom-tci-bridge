@@ -18,7 +18,7 @@ import (
 )
 
 // AppVersion is the semantic version reported by /api/app.
-const AppVersion = "1.0.1"
+const AppVersion = "1.0.2"
 
 //go:embed static/*
 var staticFS embed.FS

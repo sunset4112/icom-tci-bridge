@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -55,8 +56,8 @@ type Server struct {
 	cfg     ServerConfig
 	handler Handler
 
-	httpSrv  *http.Server
-	listener net.Listener
+	httpSrv   *http.Server
+	listeners []net.Listener
 
 	stateMu sync.RWMutex
 	state   TransceiverState
@@ -123,34 +124,68 @@ func NewServer(cfg ServerConfig, handler Handler) *Server {
 	}
 }
 
-// Start binds the TCP listener and begins accepting TCI WebSocket connections.
+// Start binds the TCP listener(s) and begins accepting TCI WebSocket connections.
+// For loopback addresses (127.0.0.1, localhost, ::1), it binds both IPv4 and IPv6
+// loopback best-effort so clients resolving localhost to either family can connect.
 func (s *Server) Start() error {
-	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
+	host, _, err := net.SplitHostPort(s.cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("tci listen %s: %w", s.cfg.ListenAddr, err)
 	}
-	s.listener = ln
+
+	network := "tcp"
+	if host == "127.0.0.1" {
+		network = "tcp4"
+	} else if host == "::1" {
+		network = "tcp6"
+	}
+
+	primary, err := net.Listen(network, s.cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("tci listen %s: %w", s.cfg.ListenAddr, err)
+	}
+	s.listeners = []net.Listener{primary}
+
+	_, actualPort, portErr := net.SplitHostPort(primary.Addr().String())
+	if portErr == nil && actualPort != "" {
+		if host == "127.0.0.1" || strings.EqualFold(host, "localhost") {
+			if ln6, err6 := net.Listen("tcp6", net.JoinHostPort("::1", actualPort)); err6 == nil {
+				s.listeners = append(s.listeners, ln6)
+			}
+		} else if host == "::1" {
+			if ln4, err4 := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", actualPort)); err4 == nil {
+				s.listeners = append(s.listeners, ln4)
+			}
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleWS)
 	s.httpSrv = &http.Server{Handler: mux}
 
-	go func() {
-		if err := s.httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			if s.handler != nil {
-				s.handler.OnLog(fmt.Sprintf("TCI server error: %v", err))
+	for _, ln := range s.listeners {
+		listener := ln
+		go func() {
+			if err := s.httpSrv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.logf("TCI server error (%s): %v", listener.Addr(), err)
 			}
-		}
-	}()
+		}()
+	}
 	return nil
 }
 
 // Addr returns the actual bound address (useful when ListenAddr uses port :0).
 func (s *Server) Addr() string {
-	if s.listener != nil {
-		return s.listener.Addr().String()
+	if len(s.listeners) > 0 {
+		return s.listeners[0].Addr().String()
 	}
 	return s.cfg.ListenAddr
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.handler != nil {
+		s.handler.OnLog(fmt.Sprintf(format, args...))
+	}
 }
 
 // ClientCount returns the number of currently connected TCI WebSocket clients.
@@ -181,6 +216,19 @@ func (s *Server) UpdateState(next TransceiverState) {
 	if next.VFOMaxHz == 0 {
 		next.VFOMaxHz = prev.VFOMaxHz
 	}
+	if next.VFOA == 0 {
+		next.VFOA = prev.VFOA
+	}
+	if next.VFOB == 0 {
+		next.VFOB = prev.VFOB
+		if next.VFOB == 0 {
+			next.VFOB = next.VFOA
+		}
+	}
+	if next.Mode == "" {
+		next.Mode = prev.Mode
+	}
+	next.Tune = prev.Tune
 	s.state = next
 	s.stateMu.Unlock()
 
@@ -269,6 +317,7 @@ func (s *Server) broadcastCommands(cmds ...string) {
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {
+		s.logf("TCI upgrade failed from %s (%s %s): %v", r.RemoteAddr, r.Method, r.URL.Path, err)
 		return
 	}
 
@@ -281,14 +330,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		streamSample: 2048,
 	}
 
+	s.logf("TCI client connected: %s", conn.RemoteAddr())
+
+	if err := s.sendInitialSnapshot(cl); err != nil {
+		s.logf("TCI initial snapshot failed for %s: %v", conn.RemoteAddr(), err)
+		_ = conn.Close()
+		return
+	}
+
 	s.clientsMu.Lock()
 	s.clients[cl] = struct{}{}
 	s.clientsMu.Unlock()
 
-	if s.handler != nil {
-		s.handler.OnLog(fmt.Sprintf("TCI client connected: %s", conn.RemoteAddr()))
-	}
-
+	var readErr error
 	defer func() {
 		cl.stopTXChrono()
 		wasTX := cl.clearTX()
@@ -299,18 +353,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if wasTX && s.handler != nil {
 			s.handler.OnTXClientDisconnect()
 		}
-		if s.handler != nil {
-			s.handler.OnLog(fmt.Sprintf("TCI client disconnected: %s", conn.RemoteAddr()))
+		if readErr == nil || errors.Is(readErr, io.EOF) {
+			s.logf("TCI client disconnected: %s", conn.RemoteAddr())
+		} else {
+			s.logf("TCI client disconnected: %s (err=%v)", conn.RemoteAddr(), readErr)
 		}
 	}()
-
-	if err := s.sendInitialSnapshot(cl); err != nil {
-		return
-	}
 
 	for {
 		op, payload, err := conn.ReadMessage()
 		if err != nil {
+			readErr = err
 			return
 		}
 		switch op {
@@ -324,10 +377,30 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func sanitizeDeviceName(name string) string {
+	r := strings.NewReplacer(";", " ", ":", " ", ",", " ", "\r", " ", "\n", " ")
+	out := strings.TrimSpace(r.Replace(name))
+	if out == "" {
+		return "ICOM-TCI"
+	}
+	return out
+}
+
 func (s *Server) sendInitialSnapshot(cl *tciClient) error {
 	s.stateMu.RLock()
 	st := s.state
 	s.stateMu.RUnlock()
+
+	if st.VFOA == 0 {
+		st.VFOA = 14074000
+	}
+	if st.VFOB == 0 {
+		st.VFOB = st.VFOA
+	}
+	if st.Mode == "" {
+		st.Mode = "DIGU"
+	}
+	devName := sanitizeDeviceName(st.DeviceName)
 
 	txFreq := st.VFOA
 	if st.Split && st.VFOB > 0 {
@@ -336,7 +409,7 @@ func (s *Server) sendInitialSnapshot(cl *tciClient) error {
 
 	lines := []string{
 		"protocol:esdr,1.9;",
-		fmt.Sprintf("device:%s;", st.DeviceName),
+		fmt.Sprintf("device:%s;", devName),
 		"receive_only:false;",
 		"trx_count:1;",
 		"channels_count:2;",
@@ -349,11 +422,14 @@ func (s *Server) sendInitialSnapshot(cl *tciClient) error {
 		fmt.Sprintf("audio_stream_channels:%d;", cl.channels),
 		fmt.Sprintf("audio_stream_samples:%d;", cl.streamSample),
 		fmt.Sprintf("dds:0,%d;", st.VFOA),
+		"if:0,0,0;",
+		"if:0,1,0;",
 		fmt.Sprintf("vfo:0,0,%d;", st.VFOA),
 		fmt.Sprintf("vfo:0,1,%d;", st.VFOB),
 		fmt.Sprintf("modulation:0,%s;", st.Mode),
 		"rx_filter_band:0,50,3050;",
 		"rx_enable:0,true;",
+		"rx_channel_enable:0,1,true;",
 		"tx_enable:0,true;",
 		fmt.Sprintf("split_enable:0,%t;", st.Split),
 		fmt.Sprintf("drive:0,%d;", st.Drive),
@@ -364,6 +440,9 @@ func (s *Server) sendInitialSnapshot(cl *tciClient) error {
 		"volume:0;",
 		"mute:false;",
 		"sql_enable:0,false;",
+		fmt.Sprintf("rx_smeter:0,0,%d;", st.SMeterDBm),
+		"tx_power:0.0;",
+		"tx_swr:1.0;",
 		"start;",
 		"ready;",
 	}
@@ -376,7 +455,148 @@ func (s *Server) sendInitialSnapshot(cl *tciClient) error {
 }
 
 func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
+	// Warn if a command targets a non-zero trx index (this bridge exposes trx 0 only)
 	switch cmd.Name {
+	case "vfo", "dds", "if", "modulation", "split_enable", "trx", "tune", "drive",
+		"rx_enable", "tx_enable", "rx_channel_enable", "audio_start", "audio_stop":
+		if len(cmd.Args) >= 1 && cmd.Args[0] != "" && cmd.Args[0] != "0" {
+			s.logf("TCI cmd %s targets trx=%s (use TCI Client RX1 / trx=0)", cmd.Raw, cmd.Args[0])
+			if cmd.Name == "rx_enable" {
+				_ = cl.conn.WriteText([]byte(fmt.Sprintf("rx_enable:%s,false;", cmd.Args[0])))
+				return
+			}
+			if cmd.Name == "tx_enable" {
+				_ = cl.conn.WriteText([]byte(fmt.Sprintf("tx_enable:%s,false;", cmd.Args[0])))
+				return
+			}
+		}
+	}
+
+	switch cmd.Name {
+	case "start":
+		s.logf("TCI cmd: start;")
+		_ = cl.conn.WriteText([]byte("start;"))
+
+	case "stop":
+		s.logf("TCI cmd: stop;")
+
+	case "protocol":
+		_ = cl.conn.WriteText([]byte("protocol:esdr,1.9;"))
+
+	case "device":
+		s.stateMu.RLock()
+		dev := sanitizeDeviceName(s.state.DeviceName)
+		s.stateMu.RUnlock()
+		_ = cl.conn.WriteText([]byte(fmt.Sprintf("device:%s;", dev)))
+
+	case "receive_only":
+		_ = cl.conn.WriteText([]byte("receive_only:false;"))
+
+	case "trx_count":
+		_ = cl.conn.WriteText([]byte("trx_count:1;"))
+
+	case "channels_count":
+		_ = cl.conn.WriteText([]byte("channels_count:2;"))
+
+	case "vfo_limits":
+		s.stateMu.RLock()
+		minHz, maxHz := s.state.VFOMinHz, s.state.VFOMaxHz
+		s.stateMu.RUnlock()
+		_ = cl.conn.WriteText([]byte(fmt.Sprintf("vfo_limits:%d,%d;", minHz, maxHz)))
+
+	case "if_limits":
+		_ = cl.conn.WriteText([]byte("if_limits:-15000,15000;"))
+
+	case "modulations_list":
+		_ = cl.conn.WriteText([]byte("modulations_list:AM,LSB,USB,CW,NFM,WFM,DIGL,DIGU,RTTY;"))
+
+	case "iq_samplerate":
+		_ = cl.conn.WriteText([]byte("iq_samplerate:48000;"))
+
+	case "volume":
+		_ = cl.conn.WriteText([]byte("volume:0;"))
+
+	case "mute":
+		_ = cl.conn.WriteText([]byte("mute:false;"))
+
+	case "rx_mute":
+		_ = cl.conn.WriteText([]byte("rx_mute:0,false;"))
+
+	case "sql_enable":
+		_ = cl.conn.WriteText([]byte("sql_enable:0,false;"))
+
+	case "tx_power":
+		_ = cl.conn.WriteText([]byte("tx_power:0.0;"))
+
+	case "tx_swr":
+		_ = cl.conn.WriteText([]byte("tx_swr:1.0;"))
+
+	case "tx_frequency":
+		s.stateMu.RLock()
+		txFreq := s.state.VFOA
+		if s.state.Split && s.state.VFOB > 0 {
+			txFreq = s.state.VFOB
+		}
+		s.stateMu.RUnlock()
+		_ = cl.conn.WriteText([]byte(fmt.Sprintf("tx_frequency:%d;", txFreq)))
+
+	case "tx_stream_audio_buffering":
+		ms := "50"
+		if len(cmd.Args) >= 1 && cmd.Args[0] != "" {
+			ms = cmd.Args[0]
+		}
+		_ = cl.conn.WriteText([]byte(fmt.Sprintf("tx_stream_audio_buffering:%s;", ms)))
+
+	case "if":
+		// if:<trx>,<ch> (query) or if:<trx>,<ch>,<offset_hz> (set)
+		ch := 0
+		if len(cmd.Args) >= 2 {
+			if parsed, err := strconv.Atoi(cmd.Args[1]); err == nil {
+				ch = parsed
+			}
+		}
+		if len(cmd.Args) >= 3 {
+			offset, err := strconv.ParseInt(cmd.Args[2], 10, 64)
+			if err == nil && offset != 0 && s.handler != nil {
+				s.stateMu.RLock()
+				base := s.state.VFOA
+				s.stateMu.RUnlock()
+				target := int64(base) + offset
+				if target > 0 {
+					hz := uint64(target)
+					if setErr := s.handler.OnSetVFO(ch, hz); setErr != nil {
+						s.logf("TCI if(%d,%d) error: %v", ch, offset, setErr)
+						_ = cl.conn.WriteText([]byte(fmt.Sprintf("if:0,%d,0;", ch)))
+					} else {
+						s.stateMu.Lock()
+						if ch == 0 {
+							s.state.VFOA = hz
+						} else {
+							s.state.VFOB = hz
+						}
+						split := s.state.Split
+						s.stateMu.Unlock()
+						s.broadcastCommands(
+							fmt.Sprintf("vfo:0,%d,%d;", ch, hz),
+							fmt.Sprintf("if:0,%d,0;", ch),
+						)
+						if ch == 0 {
+							s.broadcastCommands(fmt.Sprintf("dds:0,%d;", hz))
+							if !split {
+								s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
+							}
+						} else if split {
+							s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
+						}
+						return
+					}
+				}
+			}
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("if:0,%d,0;", ch)))
+		} else {
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("if:0,%d,0;", ch)))
+		}
+
 	case "vfo":
 		// vfo:<trx>,<ch>,<freq_hz> or query vfo:<trx>,<ch>
 		if len(cmd.Args) >= 3 {
@@ -401,6 +621,15 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					} else if split {
 						s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
 					}
+				} else {
+					s.logf("TCI vfo(%d,%d) error: %v", ch, hz, err)
+					s.stateMu.RLock()
+					cur := s.state.VFOA
+					if ch != 0 {
+						cur = s.state.VFOB
+					}
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("vfo:0,%d,%d;", ch, cur)))
 				}
 			}
 		} else if len(cmd.Args) == 2 {
@@ -426,6 +655,12 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 						fmt.Sprintf("dds:0,%d;", hz),
 						fmt.Sprintf("vfo:0,0,%d;", hz),
 					)
+				} else {
+					s.logf("TCI dds(%d) error: %v", hz, err)
+					s.stateMu.RLock()
+					cur := s.state.VFOA
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("dds:0,%d;", cur)))
 				}
 			}
 		} else {
@@ -444,6 +679,12 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					s.state.Mode = mod
 					s.stateMu.Unlock()
 					s.broadcastCommands(fmt.Sprintf("modulation:0,%s;", mod))
+				} else {
+					s.logf("TCI modulation(%s) error: %v", mod, err)
+					s.stateMu.RLock()
+					cur := s.state.Mode
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("modulation:0,%s;", cur)))
 				}
 			}
 		} else {
@@ -469,6 +710,12 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 						fmt.Sprintf("split_enable:0,%t;", on),
 						fmt.Sprintf("tx_frequency:%d;", txFreq),
 					)
+				} else {
+					s.logf("TCI split_enable(%t) error: %v", on, err)
+					s.stateMu.RLock()
+					cur := s.state.Split
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("split_enable:0,%t;", cur)))
 				}
 			}
 		} else {
@@ -483,7 +730,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 			on := parseBoolArg(cmd.Args[1])
 			explicitTCI := len(cmd.Args) >= 3 && strings.EqualFold(cmd.Args[2], "tci")
 			if s.handler != nil {
-				s.handler.OnLog(fmt.Sprintf("TCI cmd: %s", cmd.Raw))
+				s.logf("TCI cmd: %s", cmd.Raw)
 				s.stateMu.RLock()
 				beforePTT := s.state.PTT
 				s.stateMu.RUnlock()
@@ -505,7 +752,11 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 						cl.stopTXChrono()
 					}
 				} else {
-					s.handler.OnLog(fmt.Sprintf("TCI trx(%t) error: %v", on, err))
+					s.logf("TCI trx(%t) error: %v", on, err)
+					s.stateMu.RLock()
+					cur := s.state.PTT
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("trx:0,%t;", cur)))
 				}
 			}
 		} else {
@@ -528,8 +779,19 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 						fmt.Sprintf("tune:0,%t;", on),
 						fmt.Sprintf("trx:0,%t;", on),
 					)
+				} else {
+					s.logf("TCI tune(%t) error: %v", on, err)
+					s.stateMu.RLock()
+					cur := s.state.Tune
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("tune:0,%t;", cur)))
 				}
 			}
+		} else {
+			s.stateMu.RLock()
+			on := s.state.Tune
+			s.stateMu.RUnlock()
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("tune:0,%t;", on)))
 		}
 
 	case "drive":
@@ -546,6 +808,12 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 					s.state.Drive = pct
 					s.stateMu.Unlock()
 					s.broadcastCommands(fmt.Sprintf("drive:0,%d;", pct))
+				} else {
+					s.logf("TCI drive(%d) error: %v", pct, err)
+					s.stateMu.RLock()
+					cur := s.state.Drive
+					s.stateMu.RUnlock()
+					_ = cl.conn.WriteText([]byte(fmt.Sprintf("drive:0,%d;", cur)))
 				}
 			}
 		} else {
@@ -625,9 +893,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		cl.audioStarted = true
 		cl.rxBuf = nil
 		cl.mu.Unlock()
-		if s.handler != nil {
-			s.handler.OnLog("TCI cmd: audio_start:0;")
-		}
+		s.logf("TCI cmd: audio_start:0;")
 		_ = cl.conn.WriteText([]byte("audio_start:0;"))
 
 	case "audio_stop":
@@ -635,9 +901,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		cl.audioStarted = false
 		cl.rxBuf = nil
 		cl.mu.Unlock()
-		if s.handler != nil {
-			s.handler.OnLog("TCI cmd: audio_stop:0;")
-		}
+		s.logf("TCI cmd: audio_stop:0;")
 		_ = cl.conn.WriteText([]byte("audio_stop:0;"))
 
 	case "rx_smeter":
@@ -649,6 +913,21 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 	case "rx_enable":
 		_ = cl.conn.WriteText([]byte("rx_enable:0,true;"))
 
+	case "tx_enable":
+		_ = cl.conn.WriteText([]byte("tx_enable:0,true;"))
+
+	case "rx_channel_enable":
+		ch := "1"
+		if len(cmd.Args) >= 2 && cmd.Args[1] != "" {
+			ch = cmd.Args[1]
+		}
+		if len(cmd.Args) >= 3 {
+			on := parseBoolArg(cmd.Args[2])
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("rx_channel_enable:0,%s,%t;", ch, on)))
+		} else {
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("rx_channel_enable:0,%s,true;", ch)))
+		}
+
 	case "rx_filter_band":
 		if len(cmd.Args) >= 3 {
 			_ = cl.conn.WriteText([]byte(fmt.Sprintf("rx_filter_band:0,%s,%s;", cmd.Args[1], cmd.Args[2])))
@@ -658,6 +937,9 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 
 	case "tx_sensors_enable":
 		// Acknowledge silently or echo back
+
+	default:
+		s.logf("TCI cmd (ignored): %s", cmd.Raw)
 	}
 }
 
@@ -867,6 +1149,9 @@ func (s *Server) Close() {
 	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Close()
+	}
+	for _, ln := range s.listeners {
+		_ = ln.Close()
 	}
 	s.clientsMu.Lock()
 	for cl := range s.clients {

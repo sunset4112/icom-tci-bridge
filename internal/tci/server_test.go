@@ -1,7 +1,9 @@
 package tci
 
 import (
+	"errors"
 	"math"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -21,11 +23,17 @@ type mockHandler struct {
 	drive       int
 	txSamples   int
 	txDisconned bool
+	setVFOErr   error
+	setModeErr  error
+	logs        []string
 }
 
 func (m *mockHandler) OnSetVFO(ch int, hz uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.setVFOErr != nil {
+		return m.setVFOErr
+	}
 	if ch == 0 {
 		m.vfoA = hz
 	} else {
@@ -36,8 +44,11 @@ func (m *mockHandler) OnSetVFO(ch int, hz uint64) error {
 
 func (m *mockHandler) OnSetMode(mod string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.setModeErr != nil {
+		return m.setModeErr
+	}
 	m.mode = mod
-	m.mu.Unlock()
 	return nil
 }
 
@@ -75,7 +86,11 @@ func (m *mockHandler) OnTXClientDisconnect() {
 	m.mu.Unlock()
 }
 
-func (m *mockHandler) OnLog(string) {}
+func (m *mockHandler) OnLog(msg string) {
+	m.mu.Lock()
+	m.logs = append(m.logs, msg)
+	m.mu.Unlock()
+}
 
 func TestTCIServerCommandsAndAudio(t *testing.T) {
 	h := &mockHandler{}
@@ -308,4 +323,194 @@ func TestTCITestPTTWithoutAudioAndSingleFrameBroadcast(t *testing.T) {
 		}
 	}
 	t.Fatal("did not receive trx:0,false;")
+}
+
+func readSnapshotLines(t *testing.T, cl *ws.Conn) []string {
+	t.Helper()
+	var lines []string
+	for i := 0; i < 64; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read snapshot failed: %v", err)
+		}
+		if op == ws.OpText {
+			line := string(msg)
+			lines = append(lines, line)
+			if line == "ready;" {
+				return lines
+			}
+		}
+	}
+	t.Fatalf("did not receive ready; in snapshot: %v", lines)
+	return lines
+}
+
+func hasLine(lines []string, want string) bool {
+	for _, l := range lines {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
+
+func waitForLine(t *testing.T, cl *ws.Conn, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var seen []string
+	for time.Now().Before(deadline) {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("waiting for %q failed: %v (seen=%v)", want, err, seen)
+		}
+		if op == ws.OpText {
+			line := string(msg)
+			seen = append(seen, line)
+			if line == want {
+				return
+			}
+		}
+	}
+	t.Fatalf("did not receive %q (seen=%v)", want, seen)
+}
+
+func TestTCIUpdateStatePreservesValidFreqAndMode(t *testing.T) {
+	h := &mockHandler{}
+	srv := NewServer(ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		ICOMSampleRate: 16000,
+		InitialState: TransceiverState{
+			DeviceName: "IC-705;Test:1,2",
+			VFOA:       14074000,
+			VFOB:       14074000,
+			Mode:       "DIGU",
+		},
+	}, h)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Close()
+
+	// Push zero/empty fields (mimicking initial partial radio state)
+	srv.UpdateState(TransceiverState{
+		DeviceName: "IC-705;Test:1,2",
+		VFOA:       0,
+		VFOB:       0,
+		Mode:       "",
+		SMeterDBm:  -100,
+	})
+
+	cl, err := ws.Dial(srv.Addr(), "/")
+	if err != nil {
+		t.Fatalf("ws.Dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	lines := readSnapshotLines(t, cl)
+	for _, want := range []string{
+		"protocol:esdr,1.9;",
+		"device:IC-705 Test 1 2;",
+		"vfo:0,0,14074000;",
+		"vfo:0,1,14074000;",
+		"if:0,0,0;",
+		"if:0,1,0;",
+		"modulation:0,DIGU;",
+		"rx_channel_enable:0,1,true;",
+		"rx_smeter:0,0,-100;",
+		"tx_power:0.0;",
+		"tx_swr:1.0;",
+		"start;",
+		"ready;",
+	} {
+		if !hasLine(lines, want) {
+			t.Errorf("snapshot missing %q (got=%v)", want, lines)
+		}
+	}
+	for _, l := range lines {
+		if strings.Contains(l, "vfo:0,0,0;") || strings.Contains(l, "vfo:0,1,0;") {
+			t.Errorf("snapshot contained zero VFO frequency: %q", l)
+		}
+	}
+}
+
+func TestTCIDualStackLoopbackAndWSJTXHandshake(t *testing.T) {
+	h := &mockHandler{}
+	srv := NewServer(ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		ICOMSampleRate: 16000,
+		InitialState: TransceiverState{
+			DeviceName: "IC-705",
+			VFOA:       14074000,
+			VFOB:       14074000,
+			Mode:       "DIGU",
+		},
+	}, h)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Close()
+
+	// Connect over IPv4
+	cl4, err := ws.Dial(srv.Addr(), "/")
+	if err != nil {
+		t.Fatalf("IPv4 ws.Dial failed: %v", err)
+	}
+	defer cl4.Close()
+	_ = readSnapshotLines(t, cl4)
+
+	// Best-effort verify IPv6 loopback companion listener works when [::1] is available
+	_, port, err := net.SplitHostPort(srv.Addr())
+	if err == nil {
+		v6Addr := net.JoinHostPort("::1", port)
+		if probe, probeErr := net.DialTimeout("tcp6", v6Addr, 200*time.Millisecond); probeErr == nil {
+			_ = probe.Close()
+			cl6, err6 := ws.Dial(v6Addr, "/")
+			if err6 != nil {
+				t.Fatalf("IPv6 ws.Dial(%s) failed: %v", v6Addr, err6)
+			}
+			_ = readSnapshotLines(t, cl6)
+			_ = cl6.Close()
+		}
+	}
+
+	// Simulate full WSJT-X Improved / JTDX Test CAT sequence
+	steps := []struct {
+		send string
+		want string
+	}{
+		{"start;", "start;"},
+		{"audio_samplerate:48000;", "audio_samplerate:48000;"},
+		{"tx_stream_audio_buffering:50;", "tx_stream_audio_buffering:50;"},
+		{"rx_enable:0,true;", "rx_enable:0,true;"},
+		{"tx_enable:0;", "tx_enable:0,true;"},
+		{"if:0,0;", "if:0,0,0;"},
+		{"vfo:0,0,7074000;", "vfo:0,0,7074000;"},
+		{"vfo:0,1,7074000;", "vfo:0,1,7074000;"},
+		{"modulation:0,DIGU;", "modulation:0,DIGU;"},
+		{"split_enable:0,false;", "split_enable:0,false;"},
+		{"tune:0;", "tune:0,false;"},
+		{"trx:0,false;", "trx:0,false;"},
+	}
+	for _, st := range steps {
+		if err := cl4.WriteText([]byte(st.send)); err != nil {
+			t.Fatalf("send %q failed: %v", st.send, err)
+		}
+		waitForLine(t, cl4, st.want)
+	}
+
+	// Verify handler errors echo back current state instead of hanging the client
+	h.mu.Lock()
+	h.setVFOErr = errors.New("rig busy")
+	h.setModeErr = errors.New("rig busy")
+	h.mu.Unlock()
+
+	if err := cl4.WriteText([]byte("vfo:0,0,21074000;")); err != nil {
+		t.Fatalf("send vfo while busy: %v", err)
+	}
+	waitForLine(t, cl4, "vfo:0,0,7074000;")
+
+	if err := cl4.WriteText([]byte("modulation:0,USB;")); err != nil {
+		t.Fatalf("send modulation while busy: %v", err)
+	}
+	waitForLine(t, cl4, "modulation:0,DIGU;")
 }

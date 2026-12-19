@@ -40,8 +40,8 @@ type Conn struct {
 
 // Upgrade upgrades an HTTP request to an RFC 6455 WebSocket connection.
 func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
-	if !headerContainsToken(r.Header.Get("Connection"), "upgrade") ||
-		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+	if !headersContainToken(r.Header.Values("Connection"), "upgrade") ||
+		!headersContainToken(r.Header.Values("Upgrade"), "websocket") {
 		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return nil, errors.New("missing websocket upgrade headers")
 	}
@@ -284,15 +284,19 @@ func (c *Conn) writeFrame(op byte, payload []byte) error {
 	}
 
 	if c.isServer {
-		if _, err := c.netConn.Write(hdr[:hdrLen]); err != nil {
+		totalLen := hdrLen + plen
+		if totalLen <= 4096 {
+			var frame [4096]byte
+			copy(frame[:hdrLen], hdr[:hdrLen])
+			copy(frame[hdrLen:totalLen], payload)
+			_, err := c.netConn.Write(frame[:totalLen])
 			return err
 		}
-		if plen > 0 {
-			if _, err := c.netConn.Write(payload); err != nil {
-				return err
-			}
-		}
-		return nil
+		frame := make([]byte, totalLen)
+		copy(frame[:hdrLen], hdr[:hdrLen])
+		copy(frame[hdrLen:], payload)
+		_, err := c.netConn.Write(frame)
+		return err
 	}
 
 	// Client frames must be masked per RFC 6455
@@ -316,10 +320,12 @@ func computeAcceptKey(key string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-func headerContainsToken(headerVal, token string) bool {
-	for _, part := range strings.Split(headerVal, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), token) {
-			return true
+func headersContainToken(values []string, token string) bool {
+	for _, headerVal := range values {
+		for _, part := range strings.Split(headerVal, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
 		}
 	}
 	return false

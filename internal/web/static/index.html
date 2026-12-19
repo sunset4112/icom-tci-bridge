@@ -370,7 +370,7 @@
   <ul class="guide-list">
     <li><b>IC-7300MK2（网线 LAN）</b>：开启 <code>Network Control = ON</code>，端口 <code>50001</code>，CI-V 默认 <code>0xB6</code>；务必设置 <code>SET &gt; Connectors &gt; MOD Input &gt; DATA MOD = LAN</code>。</li>
     <li><b>IC-705（Wi-Fi WLAN）</b>：连入同一局域网并开启远程控制，端口 <code>50001</code>，CI-V 默认 <code>0xA4</code>；务必设置 <code>SET &gt; Connectors &gt; MOD Input &gt; DATA MOD = WLAN</code>。</li>
-    <li><b>WSJT-X / JTDX 端</b>：<code>Settings &gt; Radio</code> 选择 <b>TCI Client</b>，Server 填入卡片上的 <b>TCI 端点</b>（如 <code>127.0.0.1:40001</code> 或 <code>127.0.0.1:40002</code>），<code>Mode = Data/Pkt</code>，<code>PTT = CAT</code>；<code>Settings &gt; Audio</code> 输入输出均选择 <b>TCI Audio</b>。</li>
+    <li><b>WSJT-X / JTDX 端</b>：请使用 <b>WSJT-X Improved</b> 或 <b>JTDX</b>（原版 WSJT-X 内置 Hamlib <code>TCI 1.x</code> 未完善）。<code>Settings &gt; Radio</code> 选择 <b>TCI Client RX1</b>（或 <b>TCI Client</b>），Server 填入卡片上的 <b>TCI 端点</b>（如 <code>127.0.0.1:40001</code>、<code>127.0.0.1:40002</code> 或 <code>localhost:40002</code>，<b>不要加 <code>ws://</code> 前缀</b>），<code>Mode = Data/Pkt</code>，<code>PTT = CAT</code>；<code>Settings &gt; Audio</code> 输入输出均选择 <b>TCI Audio</b>（开启 <code>Use TCI Audio</code> 后请<b>重启 WSJT-X</b>）。若仍提示失败，请展开卡片下方「运行日志」查看 TCI 连接记录。</li>
     <li><b>双机同时运行</b>：使用 <code>wsjtx --rig-name=IC7300MK2</code> 和 <code>wsjtx --rig-name=IC705</code> 同时连接两台电台。</li>
     <li><b>后台驻留</b>：关闭窗口后程序会保留在 macOS 顶部菜单栏 / Windows 系统托盘继续为 WSJT-X 提供服务；若需彻底退出请从菜单栏/托盘点击退出。</li>
   </ul>
@@ -617,7 +617,7 @@ function render() {
 
         <details class="log-drawer" ${isOpen ? 'open' : ''} ontoggle="logDrawerOpen['${esc(r.id)}']=this.open">
           <summary>运行日志 (${(r.logs || []).length} 条)</summary>
-          <div class="logs">${esc((r.logs || []).slice(-16).join('\n'))}</div>
+          <div class="logs">${esc((r.logs || []).slice(-30).join('\n'))}</div>
         </details>
 
         <div class="card-actions">
