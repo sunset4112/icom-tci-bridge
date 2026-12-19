@@ -78,6 +78,7 @@ type tciClient struct {
 	channels     uint32
 	streamSample int // total scalar samples per packet (frames * channels)
 	audioStarted bool
+	rxSensors    bool
 	isTX         bool
 
 	rxResampler *audio.Resampler
@@ -267,10 +268,30 @@ func (s *Server) UpdateState(next TransceiverState) {
 	}
 	if next.SMeterDBm != prev.SMeterDBm {
 		msgs = append(msgs, fmt.Sprintf("rx_smeter:0,0,%d;", next.SMeterDBm))
+		s.broadcastToRxSensors(fmt.Sprintf("rx_sensors:0,%d.0;", next.SMeterDBm))
 	}
 
 	if len(msgs) > 0 {
 		s.broadcastCommands(msgs...)
+	}
+}
+
+func (s *Server) broadcastToRxSensors(msg string) {
+	s.clientsMu.Lock()
+	snapshot := make([]*tciClient, 0, len(s.clients))
+	for cl := range s.clients {
+		cl.mu.Lock()
+		enabled := cl.rxSensors
+		cl.mu.Unlock()
+		if enabled {
+			snapshot = append(snapshot, cl)
+		}
+	}
+	s.clientsMu.Unlock()
+
+	b := []byte(msg)
+	for _, cl := range snapshot {
+		_ = cl.conn.WriteText(b)
 	}
 }
 
@@ -408,7 +429,7 @@ func (s *Server) sendInitialSnapshot(cl *tciClient) error {
 	}
 
 	lines := []string{
-		"protocol:esdr,1.9;",
+		"protocol:ExpertSDR3,1.9;",
 		fmt.Sprintf("device:%s;", devName),
 		"receive_only:false;",
 		"trx_count:1;",
@@ -481,7 +502,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		s.logf("TCI cmd: stop;")
 
 	case "protocol":
-		_ = cl.conn.WriteText([]byte("protocol:esdr,1.9;"))
+		_ = cl.conn.WriteText([]byte("protocol:ExpertSDR3,1.9;"))
 
 	case "device":
 		s.stateMu.RLock()
@@ -600,15 +621,19 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 	case "vfo":
 		// vfo:<trx>,<ch>,<freq_hz> or query vfo:<trx>,<ch>
 		if len(cmd.Args) >= 3 {
+			s.logf("TCI cmd: %s", cmd.Raw)
 			ch, err1 := strconv.Atoi(cmd.Args[1])
 			hz, err2 := strconv.ParseUint(cmd.Args[2], 10, 64)
 			if err1 == nil && err2 == nil && s.handler != nil {
 				if err := s.handler.OnSetVFO(ch, hz); err == nil {
 					s.stateMu.Lock()
+					prevVFOA := s.state.VFOA
+					curVFOB := s.state.VFOB
 					if ch == 0 {
 						s.state.VFOA = hz
 					} else {
 						s.state.VFOB = hz
+						curVFOB = hz
 					}
 					split := s.state.Split
 					s.stateMu.Unlock()
@@ -617,6 +642,13 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 						s.broadcastCommands(fmt.Sprintf("dds:0,%d;", hz))
 						if !split {
 							s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
+						}
+						// Wake up JTDX / WSJT-X band_change waiter (>1 MHz jump expects vfo:0,1,...)
+						if hz > prevVFOA+1000000 || prevVFOA > hz+1000000 {
+							if curVFOB == 0 {
+								curVFOB = hz
+							}
+							s.broadcastCommands(fmt.Sprintf("vfo:0,1,%d;", curVFOB))
 						}
 					} else if split {
 						s.broadcastCommands(fmt.Sprintf("tx_frequency:%d;", hz))
@@ -672,6 +704,7 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 
 	case "modulation":
 		if len(cmd.Args) >= 2 {
+			s.logf("TCI cmd: %s", cmd.Raw)
 			mod := strings.ToUpper(cmd.Args[1])
 			if s.handler != nil {
 				if err := s.handler.OnSetMode(mod); err == nil {
@@ -695,8 +728,19 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		}
 
 	case "split_enable":
+		var setArg string
+		isSet := false
 		if len(cmd.Args) >= 2 {
-			on := parseBoolArg(cmd.Args[1])
+			setArg = cmd.Args[1]
+			isSet = true
+		} else if len(cmd.Args) == 1 && (strings.EqualFold(cmd.Args[0], "true") || strings.EqualFold(cmd.Args[0], "false")) {
+			// WSJT-X Improved sends 1-arg split_enable:false; on connect
+			setArg = cmd.Args[0]
+			isSet = true
+		}
+		if isSet {
+			s.logf("TCI cmd: %s", cmd.Raw)
+			on := parseBoolArg(setArg)
 			if s.handler != nil {
 				if err := s.handler.OnSetSplit(on); err == nil {
 					s.stateMu.Lock()
@@ -935,6 +979,18 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 			_ = cl.conn.WriteText([]byte("rx_filter_band:0,50,3050;"))
 		}
 
+	case "rx_sensors_enable":
+		on := len(cmd.Args) >= 1 && parseBoolArg(cmd.Args[0])
+		cl.mu.Lock()
+		cl.rxSensors = on
+		cl.mu.Unlock()
+		if on {
+			s.stateMu.RLock()
+			dbm := s.state.SMeterDBm
+			s.stateMu.RUnlock()
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("rx_sensors:0,%d.0;", dbm)))
+		}
+
 	case "tx_sensors_enable":
 		// Acknowledge silently or echo back
 
@@ -956,7 +1012,21 @@ func (s *Server) handleBinaryFrame(cl *tciClient, frame []byte) {
 		return
 	}
 
-	mono := audio.DecodeTCIPCM(payload, hdr.Format, hdr.Channels)
+	channels := hdr.Channels
+	if channels != 1 && channels != 2 {
+		cl.mu.Lock()
+		channels = cl.channels
+		cl.mu.Unlock()
+		if channels != 1 && channels != 2 {
+			channels = 2
+		}
+	}
+	// JTDX/WSJT-X allocate Data_Stream with length*sizeof(float)*2 bytes; trim to declared sample count.
+	if expectedBytes := int(hdr.Length) * audio.BytesPerSample(hdr.Format); expectedBytes > 0 && expectedBytes < len(payload) {
+		payload = payload[:expectedBytes]
+	}
+
+	mono := audio.DecodeTCIPCM(payload, hdr.Format, channels)
 	if len(mono) == 0 {
 		return
 	}

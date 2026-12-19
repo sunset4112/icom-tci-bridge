@@ -408,7 +408,7 @@ func TestTCIUpdateStatePreservesValidFreqAndMode(t *testing.T) {
 
 	lines := readSnapshotLines(t, cl)
 	for _, want := range []string{
-		"protocol:esdr,1.9;",
+		"protocol:ExpertSDR3,1.9;",
 		"device:IC-705 Test 1 2;",
 		"vfo:0,0,14074000;",
 		"vfo:0,1,14074000;",
@@ -513,4 +513,104 @@ func TestTCIDualStackLoopbackAndWSJTXHandshake(t *testing.T) {
 		t.Fatalf("send modulation while busy: %v", err)
 	}
 	waitForLine(t, cl4, "modulation:0,DIGU;")
+}
+
+func TestTCIJTDXAndWSJTXQuirks(t *testing.T) {
+	h := &mockHandler{}
+	srv := NewServer(ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		ICOMSampleRate: 48000,
+		InitialState: TransceiverState{
+			DeviceName: "IC-705",
+			VFOA:       14074000,
+			VFOB:       14074000,
+			Mode:       "DIGU",
+			Split:      true,
+			SMeterDBm:  -95,
+		},
+	}, h)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Close()
+
+	cl, err := ws.Dial(srv.Addr(), "/")
+	if err != nil {
+		t.Fatalf("ws.Dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	lines := readSnapshotLines(t, cl)
+	if !hasLine(lines, "protocol:ExpertSDR3,1.9;") {
+		t.Fatalf("expected protocol:ExpertSDR3,1.9; in snapshot, got %v", lines)
+	}
+
+	// Query protocol explicitly
+	_ = cl.WriteText([]byte("protocol;"))
+	waitForLine(t, cl, "protocol:ExpertSDR3,1.9;")
+
+	// Lowercase mode from JTDX/WSJT-X Improved ESDR3 mode
+	_ = cl.WriteText([]byte("modulation:0,digu;"))
+	waitForLine(t, cl, "modulation:0,DIGU;")
+
+	// 1-arg split_enable:false; from WSJT-X Improved
+	_ = cl.WriteText([]byte("split_enable:false;"))
+	waitForLine(t, cl, "split_enable:0,false;")
+	h.mu.Lock()
+	if h.split {
+		t.Fatalf("expected handler split=false after 1-arg split_enable:false;")
+	}
+	h.mu.Unlock()
+
+	// >1 MHz VFO A band jump must emit BOTH vfo:0,0,... and vfo:0,1,...
+	_ = cl.WriteText([]byte("vfo:0,0,3573000;"))
+	waitForLine(t, cl, "vfo:0,0,3573000;")
+	waitForLine(t, cl, "vfo:0,1,14074000;")
+
+	// rx_sensors_enable:true,500; replies immediately and subscribes to future S-meter updates
+	_ = cl.WriteText([]byte("rx_sensors_enable:true,500;"))
+	waitForLine(t, cl, "rx_sensors:0,-95.0;")
+
+	srv.UpdateState(TransceiverState{
+		DeviceName: "IC-705",
+		VFOA:       3573000,
+		VFOB:       14074000,
+		Mode:       "DIGU",
+		SMeterDBm:  -73,
+	})
+	waitForLine(t, cl, "rx_sensors:0,-73.0;")
+
+	// Binary TX audio frame matching JTDX's 2x-sized allocation (hdr.Length=1024 floats = 4096 bytes,
+	// payload buffer = 8192 bytes where second half is 0xFF garbage, hdr.Channels=0).
+	mono := make([]float32, 512)
+	for i := range mono {
+		mono[i] = 0.25
+	}
+	validPCM := audio.EncodeTCIPCM(mono, SampleFloat32, 2, 1.0) // 1024 floats = 4096 bytes
+	garbage := make([]byte, len(validPCM))
+	for i := range garbage {
+		garbage[i] = 0xFF
+	}
+	hdr := StreamHeader{
+		Receiver:   0,
+		SampleRate: 48000,
+		Format:     SampleFloat32,
+		Length:     1024,
+		Type:       StreamTXAudio,
+		Channels:   0, // force fallback to cl.channels (2)
+		Count:      1,
+	}
+	frame := append(hdr.Marshal(), validPCM...)
+	frame = append(frame, garbage...)
+	if err := cl.WriteBinary(frame); err != nil {
+		t.Fatalf("write binary tx frame: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	h.mu.Lock()
+	gotSamples := h.txSamples
+	h.mu.Unlock()
+	if gotSamples != 512 {
+		t.Fatalf("expected exactly 512 decoded mono samples (trimmed from 2x JTDX buffer), got %d", gotSamples)
+	}
 }

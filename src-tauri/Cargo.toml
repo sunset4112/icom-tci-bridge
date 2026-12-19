@@ -1,6 +1,6 @@
 [package]
 name = "jiyang-bridge"
-version = "1.0.3"
+version = "1.0.4"
 description = "基阳桥接器 - ICOM IC-7300MK2 / IC-705 网络转 TCI 网关"
 authors = ["Jiyang Bridge"]
 edition = "2021"

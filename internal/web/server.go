@@ -18,7 +18,7 @@ import (
 )
 
 // AppVersion is the semantic version reported by /api/app.
-const AppVersion = "1.0.3"
+const AppVersion = "1.0.4"
 
 //go:embed static/*
 var staticFS embed.FS
@@ -43,6 +43,7 @@ func NewServer(listenAddr string, mgr *bridge.Manager) *Server {
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/ptt-off-all", s.handlePTTOffAll)
+	mux.HandleFunc("/api/clipboard", s.handleClipboard)
 	mux.HandleFunc("/api/rigs", s.handleRigs)
 	mux.HandleFunc("/api/rigs/", s.handleRigAction)
 

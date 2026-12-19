@@ -407,6 +407,16 @@
   </form>
 </dialog>
 
+<dialog id="logsModal" style="width:min(760px, 95vw)">
+  <h3 id="logsModalTitle" style="margin:0 0 8px;color:var(--accent)">运行日志（最新在上）</h3>
+  <textarea id="logsModalText" readonly style="width:100%;height:320px;font-family:var(--mono);font-size:12px;resize:vertical;background:#090d14;color:#d1d5db;border:1px solid var(--border);border-radius:8px;padding:10px;line-height:1.45"></textarea>
+  <div class="modal-actions">
+    <button type="button" class="btn" onclick="refreshLogsModal()">刷新日志</button>
+    <button type="button" class="btn btn-primary" onclick="copyLogsModal()">全部复制</button>
+    <button type="button" class="btn" onclick="document.getElementById('logsModal').close()">关闭</button>
+  </div>
+</dialog>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -489,6 +499,11 @@ async function fetchAppInfo() {
 
 async function refresh() {
   if (dragging.size > 0) return;
+  if (document.getElementById('logsModal')?.open) return;
+  try {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (sel && sel.toString().length > 0) return;
+  } catch (_) {}
   try {
     const [stRes, cfgRes] = await Promise.all([fetch('/api/status'), fetch('/api/config')]);
     const st = await stRes.json();
@@ -618,7 +633,10 @@ function render() {
         <details class="log-drawer" ${isOpen ? 'open' : ''} ontoggle="logDrawerOpen['${esc(r.id)}']=this.open">
           <summary style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <span>运行日志 (${(r.logs || []).length} 条 · 最新在上)</span>
-            <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px" onclick="event.preventDefault();event.stopPropagation();copyLogs('${esc(r.id)}')">复制日志</button>
+            <span style="display:flex;gap:6px">
+              <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px" onclick="event.preventDefault();event.stopPropagation();openLogsModal('${esc(r.id)}')">放大查看</button>
+              <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px" onclick="event.preventDefault();event.stopPropagation();copyLogs('${esc(r.id)}')">复制日志</button>
+            </span>
           </summary>
           <div class="logs">${esc((r.logs || []).slice(-30).reverse().join('\n'))}</div>
         </details>
@@ -632,22 +650,111 @@ function render() {
   }).join('');
 }
 
-function copyText(txt) {
-  navigator.clipboard?.writeText(txt);
-  showToast('已复制 TCI 地址: ' + txt);
+let activeLogsRigId = null;
+
+async function copyToClipboard(text, successMsg) {
+  // 1. Prefer native OS clipboard via local Go backend (reliable in WKWebView / WebView2)
+  try {
+    const res = await fetch('/api/clipboard', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ text })
+    });
+    if (res.ok) {
+      if (successMsg) showToast(successMsg);
+      return true;
+    }
+  } catch (_) {}
+
+  // 2. Fallback to Async Clipboard API
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      if (successMsg) showToast(successMsg);
+      return true;
+    }
+  } catch (_) {}
+
+  // 3. Fallback to hidden textarea + execCommand('copy')
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      if (successMsg) showToast(successMsg);
+      return true;
+    }
+  } catch (_) {}
+
+  showToast('自动复制失败，请在弹窗中手动 Cmd+C / Ctrl+C');
+  return false;
 }
 
-function copyLogs(id) {
+function getRigLogsText(id) {
   const r = cachedRigs.find(x => x.id === id);
-  const txt = (r && r.logs ? r.logs : []).slice().reverse().join('\n');
-  navigator.clipboard?.writeText(txt);
-  showToast(`已复制 ${r ? r.name : id} 运行日志 (${(r && r.logs ? r.logs.length : 0)} 条)`);
+  return (r && r.logs ? r.logs : []).slice().reverse().join('\n');
+}
+
+function copyText(txt) {
+  copyToClipboard(txt, '已复制 TCI 地址: ' + txt);
+}
+
+async function copyLogs(id) {
+  const r = cachedRigs.find(x => x.id === id);
+  const txt = getRigLogsText(id);
+  const ok = await copyToClipboard(txt, `已复制 ${r ? r.name : id} 运行日志 (${r && r.logs ? r.logs.length : 0} 条)`);
+  if (!ok) {
+    openLogsModal(id, true);
+  }
+}
+
+function openLogsModal(id, selectAll = false) {
+  activeLogsRigId = id;
+  const r = cachedRigs.find(x => x.id === id);
+  document.getElementById('logsModalTitle').textContent = `${r ? r.name : id} 运行日志（${r && r.logs ? r.logs.length : 0} 条 · 最新在上）`;
+  const ta = document.getElementById('logsModalText');
+  ta.value = getRigLogsText(id);
+  const dlg = document.getElementById('logsModal');
+  if (!dlg.open) dlg.showModal();
+  if (selectAll) {
+    ta.focus();
+    ta.select();
+  }
+}
+
+async function refreshLogsModal() {
+  if (!activeLogsRigId) return;
+  try {
+    const res = await fetch('/api/status');
+    const st = await res.json();
+    cachedRigs = st.rigs || [];
+    const r = cachedRigs.find(x => x.id === activeLogsRigId);
+    document.getElementById('logsModalTitle').textContent = `${r ? r.name : activeLogsRigId} 运行日志（${r && r.logs ? r.logs.length : 0} 条 · 最新在上）`;
+    document.getElementById('logsModalText').value = getRigLogsText(activeLogsRigId);
+    showToast('日志已刷新');
+  } catch (_) {}
+}
+
+async function copyLogsModal() {
+  const ta = document.getElementById('logsModalText');
+  const ok = await copyToClipboard(ta.value, '已复制全部日志');
+  if (!ok) {
+    ta.focus();
+    ta.select();
+  }
 }
 
 function copyShareCmd() {
   const txt = document.getElementById('shareMacCmd').textContent;
-  navigator.clipboard?.writeText(txt);
-  showToast('已复制 Mac 解除拦截命令');
+  copyToClipboard(txt, '已复制 Mac 解除拦截命令');
 }
 
 async function setCAT(id, payload) {

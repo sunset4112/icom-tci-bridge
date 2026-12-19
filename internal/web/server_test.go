@@ -121,4 +121,22 @@ func TestWebAPIEndpoints(t *testing.T) {
 	if err != nil || len(afterDel.Rigs) != 2 {
 		t.Fatalf("expected 2 rigs after delete, got %d (err=%v)", len(afterDel.Rigs), err)
 	}
+
+	// /api/clipboard method & payload validation (without mutating host clipboard)
+	res, err = http.Get(base + "/api/clipboard")
+	if err != nil || res.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/clipboard, got err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	res, err = http.Post(base+"/api/clipboard", "application/json", bytes.NewBufferString(`{invalid`))
+	if err != nil || res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid JSON /api/clipboard, got err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	u16 := encodeUTF16LEWithBOM("基阳A")
+	if len(u16) != 2+3*2 || u16[0] != 0xFF || u16[1] != 0xFE {
+		t.Fatalf("unexpected UTF-16LE BOM encoding: %x", u16)
+	}
 }
