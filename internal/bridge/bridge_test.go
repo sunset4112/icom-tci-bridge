@@ -296,9 +296,26 @@ func (r *mockIcomRadio) handleCIV(f []byte) []byte {
 			return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, icom.CIVAck)
 		}
 	case 0x15:
-		if len(data) == 1 && data[0] == 0x02 {
-			bcd := icom.EncodeLevelBCD(120) // S9 (-73 dBm)
-			return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, 0x15, 0x02, bcd[0], bcd[1])
+		if len(data) == 1 {
+			switch data[0] {
+			case 0x02:
+				bcd := icom.EncodeLevelBCD(120) // S9 (-73 dBm)
+				return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, 0x15, 0x02, bcd[0], bcd[1])
+			case 0x11: // Po meter
+				lvl := 0
+				if r.ptt {
+					lvl = 143 // 50%
+				}
+				bcd := icom.EncodeLevelBCD(lvl)
+				return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, 0x15, 0x11, bcd[0], bcd[1])
+			case 0x12: // SWR meter
+				lvl := 0
+				if r.ptt {
+					lvl = 48 // SWR 1.5
+				}
+				bcd := icom.EncodeLevelBCD(lvl)
+				return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, 0x15, 0x12, bcd[0], bcd[1])
+			}
 		}
 	}
 	return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, icom.CIVAck)
@@ -915,5 +932,106 @@ func TestIC9700PresetAnd23cmBand(t *testing.T) {
 	ic9700.mu.Unlock()
 	if radioVFOA != 1296174000 {
 		t.Fatalf("mock IC-9700 vfoA=%d want 1296174000", radioVFOA)
+	}
+}
+
+func TestTXPowerAndSWRTelemetry(t *testing.T) {
+	ic705 := startMockIcomRadio(t, "IC-705", icom.DefaultIC705Addr, "ham", "pass705", 14074000)
+	defer ic705.close()
+
+	cfg := config.Config{
+		WebListen: "127.0.0.1:0",
+		Rigs: []config.RigConfig{
+			{
+				ID:              "ic705",
+				Name:            "IC-705",
+				Model:           "IC-705",
+				Enabled:         true,
+				IcomHost:        "127.0.0.1",
+				IcomPort:        ic705.ctrlPort,
+				Username:        "ham",
+				Password:        "pass705",
+				CIVAddress:      "0xA4",
+				AudioSampleRate: 16000,
+				TXBufferMs:      100,
+				RXGain:          1.0,
+				TXGain:          1.0,
+				TCIListen:       "127.0.0.1:0",
+				MaxTXSeconds:    180,
+				PollIntervalMs:  100,
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, "")
+	mgr.StartAll()
+	defer mgr.StopAll()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sts := mgr.Statuses()
+		if len(sts) == 1 && sts[0].Connected {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	sts := mgr.Statuses()
+	if !sts[0].Connected {
+		t.Fatalf("ic705 failed to connect: %+v", sts)
+	}
+
+	cl, err := ws.Dial(sts[0].TCIListen, "/")
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	for i := 0; i < 64; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read snapshot: %v", err)
+		}
+		if op == ws.OpText && string(msg) == "ready;" {
+			break
+		}
+	}
+
+	if err := cl.WriteText([]byte("tx_sensors_enable:true,500;trx:0,true;")); err != nil {
+		t.Fatalf("write tx_sensors_enable + trx: %v", err)
+	}
+
+	gotSensor := false
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read tx_sensors: %v", err)
+		}
+		if op == ws.OpText && string(msg) == "tx_sensors:0,-10.0,5.0,5.0,1.5;" {
+			gotSensor = true
+			break
+		}
+	}
+	if !gotSensor {
+		t.Fatal("did not receive tx_sensors:0,-10.0,5.0,5.0,1.5; during TX")
+	}
+
+	stTX := mgr.Statuses()[0]
+	if stTX.TXPowerW < 4.9 || stTX.TXPowerPct < 49.0 || stTX.SWR < 1.4 {
+		t.Fatalf("unexpected TX telemetry: powerW=%.1f pct=%.1f swr=%.1f", stTX.TXPowerW, stTX.TXPowerPct, stTX.SWR)
+	}
+
+	// Unkey and verify live meters reset while peak values stay retained
+	if err := cl.WriteText([]byte("trx:0,false;")); err != nil {
+		t.Fatalf("write trx false: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	stRX := mgr.Statuses()[0]
+	if stRX.PTT || stRX.TXPowerW != 0 || stRX.SWR != 1.0 {
+		t.Fatalf("expected live TX meters reset on RX, got ptt=%v powerW=%.1f swr=%.1f", stRX.PTT, stRX.TXPowerW, stRX.SWR)
+	}
+	if stRX.PeakTXPowerW < 4.9 || stRX.PeakSWR < 1.4 {
+		t.Fatalf("expected last-TX peak retained, got peakW=%.1f peakSWR=%.1f", stRX.PeakTXPowerW, stRX.PeakSWR)
 	}
 }

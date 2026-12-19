@@ -30,6 +30,8 @@ type TransceiverState struct {
 	Tune       bool
 	Drive      int
 	SMeterDBm  int
+	TXPowerW   float64
+	SWR        float64
 }
 
 // Handler receives commands and TX audio from TCI clients.
@@ -79,6 +81,7 @@ type tciClient struct {
 	streamSample int // total scalar samples per packet (frames * channels)
 	audioStarted bool
 	rxSensors    bool
+	txSensors    bool
 	isTX         bool
 
 	rxResampler *audio.Resampler
@@ -115,6 +118,9 @@ func NewServer(cfg ServerConfig, handler Handler) *Server {
 	}
 	if cfg.InitialState.SMeterDBm == 0 {
 		cfg.InitialState.SMeterDBm = -120
+	}
+	if cfg.InitialState.SWR < 1.0 {
+		cfg.InitialState.SWR = 1.0
 	}
 
 	return &Server{
@@ -229,6 +235,9 @@ func (s *Server) UpdateState(next TransceiverState) {
 	if next.Mode == "" {
 		next.Mode = prev.Mode
 	}
+	if next.SWR < 1.0 {
+		next.SWR = 1.0
+	}
 	next.Tune = prev.Tune
 	s.state = next
 	s.stateMu.Unlock()
@@ -270,9 +279,38 @@ func (s *Server) UpdateState(next TransceiverState) {
 		msgs = append(msgs, fmt.Sprintf("rx_smeter:0,0,%d;", next.SMeterDBm))
 		s.broadcastToRxSensors(fmt.Sprintf("rx_sensors:0,%d.0;", next.SMeterDBm))
 	}
+	txChanged := next.TXPowerW != prev.TXPowerW || next.SWR != prev.SWR || next.PTT != prev.PTT
+	if next.TXPowerW != prev.TXPowerW {
+		msgs = append(msgs, fmt.Sprintf("tx_power:%.1f;", next.TXPowerW))
+	}
+	if next.SWR != prev.SWR {
+		msgs = append(msgs, fmt.Sprintf("tx_swr:%.1f;", next.SWR))
+	}
+	if txChanged {
+		s.broadcastToTxSensors(fmt.Sprintf("tx_sensors:0,-10.0,%.1f,%.1f,%.1f;", next.TXPowerW, next.TXPowerW, next.SWR))
+	}
 
 	if len(msgs) > 0 {
 		s.broadcastCommands(msgs...)
+	}
+}
+
+func (s *Server) broadcastToTxSensors(msg string) {
+	s.clientsMu.Lock()
+	snapshot := make([]*tciClient, 0, len(s.clients))
+	for cl := range s.clients {
+		cl.mu.Lock()
+		enabled := cl.txSensors
+		cl.mu.Unlock()
+		if enabled {
+			snapshot = append(snapshot, cl)
+		}
+	}
+	s.clientsMu.Unlock()
+
+	b := []byte(msg)
+	for _, cl := range snapshot {
+		_ = cl.conn.WriteText(b)
 	}
 }
 
@@ -547,10 +585,19 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		_ = cl.conn.WriteText([]byte("sql_enable:0,false;"))
 
 	case "tx_power":
-		_ = cl.conn.WriteText([]byte("tx_power:0.0;"))
+		s.stateMu.RLock()
+		pwr := s.state.TXPowerW
+		s.stateMu.RUnlock()
+		_ = cl.conn.WriteText([]byte(fmt.Sprintf("tx_power:%.1f;", pwr)))
 
 	case "tx_swr":
-		_ = cl.conn.WriteText([]byte("tx_swr:1.0;"))
+		s.stateMu.RLock()
+		swr := s.state.SWR
+		s.stateMu.RUnlock()
+		if swr < 1.0 {
+			swr = 1.0
+		}
+		_ = cl.conn.WriteText([]byte(fmt.Sprintf("tx_swr:%.1f;", swr)))
 
 	case "tx_frequency":
 		s.stateMu.RLock()
@@ -992,7 +1039,20 @@ func (s *Server) handleTextCommand(cl *tciClient, cmd Command) {
 		}
 
 	case "tx_sensors_enable":
-		// Acknowledge silently or echo back
+		on := len(cmd.Args) >= 1 && parseBoolArg(cmd.Args[0])
+		cl.mu.Lock()
+		cl.txSensors = on
+		cl.mu.Unlock()
+		if on {
+			s.stateMu.RLock()
+			pwr := s.state.TXPowerW
+			swr := s.state.SWR
+			s.stateMu.RUnlock()
+			if swr < 1.0 {
+				swr = 1.0
+			}
+			_ = cl.conn.WriteText([]byte(fmt.Sprintf("tx_sensors:0,-10.0,%.1f,%.1f,%.1f;", pwr, pwr, swr)))
+		}
 
 	default:
 		s.logf("TCI cmd (ignored): %s", cmd.Raw)

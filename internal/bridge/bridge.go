@@ -35,6 +35,11 @@ type RigStatus struct {
 	PTT             bool     `json:"ptt"`
 	Drive           int      `json:"drive"`
 	SMeterDBm       int      `json:"s_meter_dbm"`
+	TXPowerW        float64  `json:"tx_power_w"`
+	TXPowerPct      float64  `json:"tx_power_pct"`
+	SWR             float64  `json:"swr"`
+	PeakTXPowerW    float64  `json:"peak_tx_power_w"`
+	PeakSWR         float64  `json:"peak_swr"`
 	AudioSampleRate int      `json:"audio_sample_rate"`
 	RXGain          float64  `json:"rx_gain"`
 	TXGain          float64  `json:"tx_gain"`
@@ -72,6 +77,11 @@ type RigBridge struct {
 	lastError string
 	radioName string
 	civAddr   byte
+
+	peakMu       sync.RWMutex
+	lastPTT      bool
+	peakTXPowerW float64
+	peakSWR      float64
 
 	logMu sync.Mutex
 	logs  []string
@@ -214,6 +224,16 @@ func (b *RigBridge) Status() RigStatus {
 	copy(logsCopy, b.logs)
 	b.logMu.Unlock()
 
+	b.peakMu.RLock()
+	peakW := b.peakTXPowerW
+	peakSWR := b.peakSWR
+	b.peakMu.RUnlock()
+
+	curSWR := rs.SWR
+	if curSWR < 1.0 {
+		curSWR = 1.0
+	}
+
 	return RigStatus{
 		ID:              b.cfg.ID,
 		Name:            b.cfg.Name,
@@ -233,6 +253,11 @@ func (b *RigBridge) Status() RigStatus {
 		PTT:             rs.PTT,
 		Drive:           rs.Drive,
 		SMeterDBm:       rs.SMeterDBm,
+		TXPowerW:        rs.TXPowerW,
+		TXPowerPct:      rs.TXPowerPct,
+		SWR:             curSWR,
+		PeakTXPowerW:    peakW,
+		PeakSWR:         peakSWR,
 		AudioSampleRate: b.cfg.AudioSampleRate,
 		RXGain:          math.Float64frombits(b.rxGainBit.Load()),
 		TXGain:          math.Float64frombits(b.txGainBit.Load()),
@@ -304,6 +329,22 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 				}
 				b.errMu.Unlock()
 
+				b.peakMu.Lock()
+				if rs.PTT {
+					if !b.lastPTT {
+						b.peakTXPowerW = 0
+						b.peakSWR = 0
+					}
+					if rs.TXPowerW > b.peakTXPowerW {
+						b.peakTXPowerW = rs.TXPowerW
+					}
+					if rs.SWR >= 1.0 && rs.SWR > b.peakSWR {
+						b.peakSWR = rs.SWR
+					}
+				}
+				b.lastPTT = rs.PTT
+				b.peakMu.Unlock()
+
 				b.tciSrv.UpdateState(tci.TransceiverState{
 					DeviceName: b.cfg.Name,
 					VFOMinHz:   b.preset.VFOMinHz,
@@ -315,6 +356,8 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 					PTT:        rs.PTT,
 					Drive:      rs.Drive,
 					SMeterDBm:  rs.SMeterDBm,
+					TXPowerW:   rs.TXPowerW,
+					SWR:        rs.SWR,
 				})
 			},
 			func(pcm16LE []byte) {
@@ -531,6 +574,8 @@ func (b *RigBridge) syncTCIState() {
 		PTT:        rs.PTT,
 		Drive:      rs.Drive,
 		SMeterDBm:  rs.SMeterDBm,
+		TXPowerW:   rs.TXPowerW,
+		SWR:        rs.SWR,
 	})
 }
 

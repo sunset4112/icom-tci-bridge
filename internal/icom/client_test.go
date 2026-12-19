@@ -58,6 +58,35 @@ func TestLevelBCDAndModes(t *testing.T) {
 			SMeterToDBm(0), SMeterToDBm(120), SMeterToDBm(241))
 	}
 
+	if got := PoMeterToPercent(0); got != 0 {
+		t.Fatalf("PoMeterToPercent(0)=%v want 0", got)
+	}
+	if got := PoMeterToPercent(143); got < 49.9 || got > 50.1 {
+		t.Fatalf("PoMeterToPercent(143)=%v want 50", got)
+	}
+	if got := PoMeterToPercent(212); got < 99.9 || got > 100.1 {
+		t.Fatalf("PoMeterToPercent(212)=%v want 100", got)
+	}
+	if got := PoMeterToPercent(255); got != 100 {
+		t.Fatalf("PoMeterToPercent(255)=%v want 100", got)
+	}
+
+	if MaxPowerWatts("IC-7300MK2", 14074000) != 100 ||
+		MaxPowerWatts("IC-705", 14074000) != 10 ||
+		MaxPowerWatts("IC-9700", 144174000) != 100 ||
+		MaxPowerWatts("IC-9700", 432174000) != 75 ||
+		MaxPowerWatts("IC-9700", 1296174000) != 10 {
+		t.Fatal("unexpected MaxPowerWatts mapping")
+	}
+
+	if SWRMeterToRatio(0) != 1.0 || SWRMeterToRatio(48) != 1.5 || SWRMeterToRatio(80) != 2.0 || SWRMeterToRatio(120) != 3.0 {
+		t.Fatalf("unexpected SWRMeterToRatio calibration: 0=%v 48=%v 80=%v 120=%v",
+			SWRMeterToRatio(0), SWRMeterToRatio(48), SWRMeterToRatio(80), SWRMeterToRatio(120))
+	}
+	if got := SWRMeterToRatio(200); got <= 3.0 || got > 9.9 {
+		t.Fatalf("SWRMeterToRatio(200)=%v out of expected (3.0, 9.9]", got)
+	}
+
 	m, data, ok := TCIModeToICOM("DIGU")
 	if !ok || m != ModeUSB || !data {
 		t.Fatalf("DIGU mapping failed: mode=%x data=%v ok=%v", m, data, ok)

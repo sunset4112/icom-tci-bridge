@@ -185,6 +185,7 @@
   }
 
   .meters { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .tx-meters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .meter {
     background: var(--panel2);
     padding: 8px 10px;
@@ -197,6 +198,13 @@
   .meter-hdr { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
   .bar-bg { height: 7px; background: #0a0e14; border-radius: 4px; overflow: hidden; }
   .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #22c55e, #eab308 70%, #ef4444); transition: width 0.12s linear; }
+  .bar-fill.po { background: linear-gradient(90deg, #06b6d4, #38bdf8 60%, #22c55e); }
+  .bar-fill.swr-good { background: linear-gradient(90deg, #22c55e, #4ade80); }
+  .bar-fill.swr-warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .bar-fill.swr-bad { background: linear-gradient(90deg, #ef4444, #f87171); }
+  .swr-good { color: #86efac; }
+  .swr-warn { color: #fbbf24; }
+  .swr-bad { color: #fca5a5; font-weight: 700; }
   .s-ticks { display: flex; justify-content: space-between; font-size: 9px; color: #64748b; font-family: var(--mono); }
   .gain-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
   .gain-row input[type="range"] { width: 78px; }
@@ -486,6 +494,18 @@ function smeterPct(dbm) {
   return dbToPct(dbm, -127, -13);
 }
 
+function swrPct(swr) {
+  if (!swr || swr <= 1.0) return 0;
+  if (swr >= 3.0) return 100;
+  return Math.round(((swr - 1.0) / 2.0) * 100);
+}
+
+function swrClass(swr) {
+  if (swr > 2.0) return 'swr-bad';
+  if (swr > 1.5) return 'swr-warn';
+  return 'swr-good';
+}
+
 function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
@@ -572,6 +592,8 @@ function render() {
           <div class="status-pills">
             <span class="pill">${esc(r.mode || '---')}</span>
             <span class="pill">PWR ${r.drive}%</span>
+            ${r.ptt ? `<span class="pill">Po ${(r.tx_power_w || 0).toFixed(1)}W</span>` : ''}
+            ${r.ptt ? `<span class="pill ${swrClass(r.swr || 1.0)}">SWR ${(r.swr || 1.0).toFixed(1)}</span>` : ''}
             <button class="chip-btn ${r.split ? 'active' : ''}" onclick="setCAT('${esc(r.id)}', {split: ${!r.split}})">SPLIT</button>
             <span class="pill ${r.ptt ? 'ptt' : 'rx'}">${r.ptt ? 'TX ON' : 'RX'}</span>
           </div>
@@ -628,6 +650,29 @@ function render() {
                 onchange="dragging.delete('${esc(r.id)}-tx'); setGains('${esc(r.id)}', ${rxGain}, parseFloat(this.value))">
               <span>${txGain}x</span>
             </div>
+          </div>
+        </div>
+
+        <div class="tx-meters">
+          <div class="meter">
+            <div class="meter-hdr">
+              <span>发射功率 (Po)</span>
+              <span>${r.ptt
+                ? `${(r.tx_power_w || 0).toFixed(1)} W (${Math.round(r.tx_power_pct || 0)}%)`
+                : `0.0 W${(r.peak_tx_power_w || 0) > 0 ? ` · 上次峰值 ${r.peak_tx_power_w.toFixed(1)} W` : ''}`}</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fill po" style="width:${r.ptt ? Math.min(100, Math.round(r.tx_power_pct || 0)) : 0}%"></div></div>
+            <div class="s-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+          </div>
+          <div class="meter">
+            <div class="meter-hdr">
+              <span>驻波比 (SWR)</span>
+              <span>${r.ptt
+                ? `<span class="${swrClass(r.swr || 1.0)}">${(r.swr || 1.0).toFixed(1)}</span>`
+                : `--${(r.peak_swr || 0) >= 1.0 ? ` · 上次 <span class="${swrClass(r.peak_swr)}">${r.peak_swr.toFixed(1)}</span>` : ''}`}</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fill ${swrClass(r.swr || 1.0)}" style="width:${r.ptt ? swrPct(r.swr || 1.0) : 0}%"></div></div>
+            <div class="s-ticks"><span>1.0</span><span>1.5</span><span>2.0</span><span>3.0</span><span>∞</span></div>
           </div>
         </div>
 

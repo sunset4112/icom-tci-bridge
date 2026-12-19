@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -21,9 +22,12 @@ type RadioState struct {
 	VFOB      uint64
 	Mode      string
 	Split     bool
-	PTT       bool
-	Drive     int // 0..100 %
-	SMeterDBm int
+	PTT        bool
+	Drive      int // 0..100 %
+	SMeterDBm  int
+	TXPowerPct float64 // 0..100 % measured via 0x15 0x11
+	TXPowerW   float64 // estimated Watts from model max power
+	SWR        float64 // 1.0..9.9 measured via 0x15 0x12
 }
 
 // ClientConfig configures a connection to an ICOM transceiver over LAN/WLAN.
@@ -126,6 +130,7 @@ func NewClient(cfg ClientConfig) *Client {
 			CIVAddr:   cfg.CIVAddr,
 			Mode:      "DIGU",
 			SMeterDBm: -120,
+			SWR:       1.0,
 		},
 	}
 	c.civAddr.Store(uint32(cfg.CIVAddr))
@@ -536,7 +541,14 @@ func (c *Client) dispatchCIVFrame(frame []byte) {
 	case 0x1C: // PTT
 		if len(data) >= 2 && data[0] == 0x00 {
 			ptt := data[1] != 0x00
-			c.updateState(func(s *RadioState) { s.PTT = ptt })
+			c.updateState(func(s *RadioState) {
+				s.PTT = ptt
+				if !ptt {
+					s.TXPowerPct = 0
+					s.TXPowerW = 0
+					s.SWR = 1.0
+				}
+			})
 		}
 	case 0x14: // RF Power
 		if len(data) >= 3 && data[0] == 0x0A {
@@ -544,10 +556,28 @@ func (c *Client) dispatchCIVFrame(frame []byte) {
 				c.updateState(func(s *RadioState) { s.Drive = CIVLevelToPercent(lvl) })
 			}
 		}
-	case 0x15: // S-meter
-		if len(data) >= 3 && data[0] == 0x02 {
-			if raw, err := DecodeLevelBCD(data[1:3]); err == nil {
-				c.updateState(func(s *RadioState) { s.SMeterDBm = SMeterToDBm(raw) })
+	case 0x15: // Meters (S-meter 0x02, Po 0x11, SWR 0x12)
+		if len(data) >= 3 {
+			switch data[0] {
+			case 0x02:
+				if raw, err := DecodeLevelBCD(data[1:3]); err == nil {
+					c.updateState(func(s *RadioState) { s.SMeterDBm = SMeterToDBm(raw) })
+				}
+			case 0x11:
+				if raw, err := DecodeLevelBCD(data[1:3]); err == nil {
+					pct := PoMeterToPercent(raw)
+					c.updateState(func(s *RadioState) {
+						s.TXPowerPct = math.Round(pct*10) / 10
+						s.TXPowerW = math.Round(pct/100.0*MaxPowerWatts(c.cfg.Model, s.VFOA)*10) / 10
+					})
+				}
+			case 0x12:
+				if raw, err := DecodeLevelBCD(data[1:3]); err == nil {
+					swr := SWRMeterToRatio(raw)
+					c.updateState(func(s *RadioState) {
+						s.SWR = math.Round(swr*10) / 10
+					})
+				}
 			}
 		}
 	case 0x1A: // DATA mode subcommand 0x06
@@ -773,7 +803,14 @@ func (c *Client) SetPTT(ctx context.Context, on bool) error {
 		c.logf("CI-V SetPTT(%t) rejected (NAK)", on)
 		return errors.New("radio rejected PTT command")
 	}
-	c.updateState(func(s *RadioState) { s.PTT = on })
+	c.updateState(func(s *RadioState) {
+		s.PTT = on
+		if !on {
+			s.TXPowerPct = 0
+			s.TXPowerW = 0
+			s.SWR = 1.0
+		}
+	})
 	return nil
 }
 
@@ -817,16 +854,23 @@ func (c *Client) SendTXAudio(pcm16LE []byte) error {
 	return nil
 }
 
-// PollOnce queries VFO A, VFO B, Mode, Split, PTT, Drive, and S-Meter from the radio.
-// Polling is skipped while transmitting (PTT == true) so CI-V traffic never interferes with TX.
+// PollOnce queries VFO A, VFO B, Mode, Split, PTT, Drive, and S-Meter during RX,
+// and queries ONLY Po (0x15 0x11) and SWR (0x15 0x12) during TX so TX audio/CAT stay unobstructed.
 func (c *Client) PollOnce(ctx context.Context) {
-	if c.closed.Load() || c.State().PTT {
+	if c.closed.Load() {
 		return
 	}
 	if !c.pollInFlight.CompareAndSwap(false, true) {
 		return
 	}
 	defer c.pollInFlight.Store(false)
+
+	if c.State().PTT {
+		const txPollTimeout = 200 * time.Millisecond
+		_, _ = c.sendCIVAndWaitTimeout(ctx, txPollTimeout, 0x15, 0x11) // Po meter
+		_, _ = c.sendCIVAndWaitTimeout(ctx, txPollTimeout, 0x15, 0x12) // SWR meter
+		return
+	}
 
 	const pollTimeout = 300 * time.Millisecond
 	nowNs := time.Now().UnixNano()
@@ -943,5 +987,8 @@ func (c *Client) Close() {
 	c.updateState(func(s *RadioState) {
 		s.Connected = false
 		s.PTT = false
+		s.TXPowerPct = 0
+		s.TXPowerW = 0
+		s.SWR = 1.0
 	})
 }

@@ -241,3 +241,60 @@ func CIVLevelToPercent(val int) int {
 	}
 	return int(math.Round(float64(val) * 100.0 / 255.0))
 }
+
+// PoMeterToPercent converts an ICOM CI-V 0x15 0x11 Po meter raw value (0..212+) to 0..100%.
+// Standard ICOM calibration: 0 = 0%, 143 = 50%, 212 = 100%.
+func PoMeterToPercent(raw int) float64 {
+	if raw <= 0 {
+		return 0.0
+	}
+	if raw <= 143 {
+		return (float64(raw) / 143.0) * 50.0
+	}
+	if raw <= 212 {
+		return 50.0 + (float64(raw-143)/69.0)*50.0
+	}
+	return 100.0
+}
+
+// MaxPowerWatts returns the nominal maximum RF output power in Watts for a transceiver model and frequency.
+func MaxPowerWatts(model string, vfoHz uint64) float64 {
+	switch strings.ToUpper(strings.TrimSpace(model)) {
+	case "IC-705":
+		return 10.0
+	case "IC-9700":
+		if vfoHz >= 1000000000 {
+			return 10.0 // 23cm
+		}
+		if vfoHz >= 400000000 {
+			return 75.0 // 70cm
+		}
+		return 100.0 // 2m
+	case "IC-7300MK2":
+		return 100.0
+	default:
+		return 100.0
+	}
+}
+
+// SWRMeterToRatio converts an ICOM CI-V 0x15 0x12 SWR meter raw value (0..255) to SWR ratio (1.0..9.9).
+// Standard ICOM calibration: 0 = 1.0, 48 = 1.5, 80 = 2.0, 120 = 3.0.
+func SWRMeterToRatio(raw int) float64 {
+	if raw <= 0 {
+		return 1.0
+	}
+	if raw <= 48 {
+		return 1.0 + (float64(raw)/48.0)*0.5
+	}
+	if raw <= 80 {
+		return 1.5 + (float64(raw-48)/32.0)*0.5
+	}
+	if raw <= 120 {
+		return 2.0 + (float64(raw-80)/40.0)*1.0
+	}
+	v := 3.0 + (float64(raw-120)/135.0)*7.0
+	if v > 9.9 {
+		return 9.9
+	}
+	return v
+}
