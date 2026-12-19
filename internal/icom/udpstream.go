@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// DefaultRecvTimeout is the maximum time a stream may receive no packets from
+// the radio after handshake completion before being considered disconnected.
+const DefaultRecvTimeout = 5 * time.Second
+
 // UDPStream manages one ICOM LAN UDP channel (Control, CI-V, or Audio),
 // handling ephemeral local port binding, handshake (AYT/IAH/AYR/IAR),
 // ping/idle keep-alives, tracked sequence caching, and retransmit requests.
@@ -23,14 +27,19 @@ type UDPStream struct {
 	localID  uint32
 	remoteID atomic.Uint32
 
-	seqMu      sync.Mutex
-	nextSeq    uint16
-	sentCache  [1024]cachedPkt
-	writeMu    sync.Mutex
-	lastSentAt atomic.Int64 // unix nano
+	seqMu         sync.Mutex
+	nextSeq       uint16
+	sentCache     [1024]cachedPkt
+	writeMu       sync.Mutex
+	lastSentAt    atomic.Int64 // unix nano
+	lastRecvAt    atomic.Int64 // unix nano
+	recvTimeout   atomic.Int64 // time.Duration in ns
+	handshakeDone atomic.Bool
+	writeErrCount atomic.Int32
 
 	onPacket func(pkt []byte)
 	onError  func(err error)
+	errOnce  sync.Once
 
 	handshakeMu sync.Mutex
 	gotIAH      chan struct{}
@@ -75,14 +84,16 @@ func NewUDPStream(name string, remoteHost string) (*UDPStream, error) {
 		localID = 0x12345678
 	}
 
-	return &UDPStream{
+	s := &UDPStream{
 		name:    name,
 		conn:    conn,
 		localID: localID,
 		nextSeq: 1,
 		gotIAH:  make(chan struct{}),
 		gotIAR:  make(chan struct{}),
-	}, nil
+	}
+	s.recvTimeout.Store(int64(DefaultRecvTimeout))
+	return s, nil
 }
 
 // LocalPort returns the local ephemeral UDP port bound by this stream.
@@ -108,9 +119,24 @@ func (s *UDPStream) SetHandlers(onPacket func([]byte), onError func(error)) {
 	s.onError = onError
 }
 
+// SetRecvTimeout configures the post-handshake dead-peer receive timeout.
+// A zero or negative value disables the watchdog.
+func (s *UDPStream) SetRecvTimeout(d time.Duration) {
+	s.recvTimeout.Store(int64(d))
+}
+
+func (s *UDPStream) reportError(err error) {
+	s.errOnce.Do(func() {
+		if s.onError != nil && !s.closed.Load() {
+			s.onError(err)
+		}
+	})
+}
+
 // Start begins the background UDP receive loop and keep-alive loop for the given remote address.
 func (s *UDPStream) Start(parent context.Context, remoteAddr *net.UDPAddr) {
 	s.remote = remoteAddr
+	s.lastRecvAt.Store(time.Now().UnixNano())
 	ctx, cancel := context.WithCancel(parent)
 	s.cancel = cancel
 
@@ -221,14 +247,22 @@ func (s *UDPStream) readLoop(ctx context.Context) {
 		n, _, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if s.handshakeDone.Load() && !s.closed.Load() {
+					timeout := time.Duration(s.recvTimeout.Load())
+					if timeout > 0 {
+						last := s.lastRecvAt.Load()
+						if last > 0 && time.Since(time.Unix(0, last)) > timeout {
+							s.reportError(fmt.Errorf("%s stream timeout (no response from radio for %s)", s.name, timeout))
+							return
+						}
+					}
+				}
 				continue
 			}
 			if s.closed.Load() || ctx.Err() != nil {
 				return
 			}
-			if s.onError != nil {
-				s.onError(err)
-			}
+			s.reportError(err)
 			return
 		}
 		if n < HeaderSize {
@@ -240,6 +274,9 @@ func (s *UDPStream) readLoop(ctx context.Context) {
 		h, err := ParseHeader(pkt)
 		if err != nil {
 			continue
+		}
+		if h.Type != PktDisconnect {
+			s.lastRecvAt.Store(time.Now().UnixNano())
 		}
 
 		switch h.Type {
@@ -253,6 +290,8 @@ func (s *UDPStream) readLoop(ctx context.Context) {
 			if h.SentID != 0 {
 				s.remoteID.Store(h.SentID)
 			}
+			s.lastRecvAt.Store(time.Now().UnixNano())
+			s.handshakeDone.Store(true)
 			s.iarOnce.Do(func() { close(s.gotIAR) })
 		case PktPing:
 			if n >= LenPing {
@@ -266,9 +305,7 @@ func (s *UDPStream) readLoop(ctx context.Context) {
 		case PktRetransmit:
 			s.handleRetransmit(h, pkt)
 		case PktDisconnect:
-			if s.onError != nil {
-				s.onError(fmt.Errorf("%s received disconnect from radio (remoteID=0x%08X)", s.name, s.remoteID.Load()))
-			}
+			s.reportError(fmt.Errorf("%s received disconnect from radio (remoteID=0x%08X)", s.name, s.remoteID.Load()))
 			return
 		case PktData:
 			if n > HeaderSize && s.onPacket != nil {
@@ -332,7 +369,14 @@ func (s *UDPStream) keepAliveLoop(ctx context.Context) {
 			pingSeq++
 			nowMs := uint32(time.Now().UnixMilli() & 0xFFFFFFFF)
 			pkt := BuildPingPacket(pingSeq, s.localID, s.remoteID.Load(), false, nowMs)
-			_ = s.writeRaw(pkt)
+			if err := s.writeRaw(pkt); err != nil {
+				if !s.closed.Load() && ctx.Err() == nil && s.writeErrCount.Add(1) >= 5 {
+					s.reportError(fmt.Errorf("%s send error: %w", s.name, err))
+					return
+				}
+			} else {
+				s.writeErrCount.Store(0)
+			}
 		case <-idleTicker.C:
 			if s.remoteID.Load() == 0 {
 				continue
@@ -340,7 +384,14 @@ func (s *UDPStream) keepAliveLoop(ctx context.Context) {
 			last := s.lastSentAt.Load()
 			if time.Since(time.Unix(0, last)) >= 90*time.Millisecond {
 				idle := BuildControlPacket(PktData, 0, s.localID, s.remoteID.Load())
-				_ = s.writeRaw(idle)
+				if err := s.writeRaw(idle); err != nil {
+					if !s.closed.Load() && ctx.Err() == nil && s.writeErrCount.Add(1) >= 5 {
+						s.reportError(fmt.Errorf("%s send error: %w", s.name, err))
+						return
+					}
+				} else {
+					s.writeErrCount.Store(0)
+				}
 			}
 		}
 	}

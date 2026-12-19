@@ -575,6 +575,7 @@ function render() {
             <div class="submeta">${esc(r.icom_host)}:${r.icom_port} · CI-V ${esc(r.civ_addr)} · ${r.audio_sample_rate} Hz</div>
           </div>
           <div style="display:flex;gap:6px">
+            ${r.enabled ? `<button class="btn btn-sm" onclick="reconnectRig('${esc(r.id)}')">重连</button>` : ''}
             <button class="btn btn-sm" onclick="toggleRig('${esc(r.id)}')">${r.enabled ? '停用' : '启用'}</button>
             <button class="btn btn-sm" onclick="openEditModal('${esc(r.id)}')">设置</button>
           </div>
@@ -871,6 +872,17 @@ async function setGains(id, rxGain, txGain) {
 
 async function toggleRig(id) {
   await fetch(`/api/rigs/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+  refresh();
+}
+
+async function reconnectRig(id) {
+  const res = await fetch(`/api/rigs/${encodeURIComponent(id)}/reconnect`, { method: 'POST' });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    showToast('重连失败: ' + (d.error || res.status));
+    return;
+  }
+  showToast('正在重新连接电台...');
   refresh();
 }
 

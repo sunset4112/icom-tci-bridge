@@ -86,6 +86,9 @@ type RigBridge struct {
 	logMu sync.Mutex
 	logs  []string
 
+	reconnectCh chan struct{}
+	recvTimeout atomic.Int64
+
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
@@ -97,11 +100,12 @@ func NewRigBridge(cfg config.RigConfig) *RigBridge {
 	addr, _ := config.ParseCIVAddress(cfg.CIVAddress, cfg.Model)
 
 	rb := &RigBridge{
-		cfg:       cfg,
-		preset:    preset,
-		txRing:    audio.NewSampleRingBuffer(cfg.AudioSampleRate * 2),
-		radioName: cfg.Model,
-		civAddr:   addr,
+		cfg:         cfg,
+		preset:      preset,
+		txRing:      audio.NewSampleRingBuffer(cfg.AudioSampleRate * 2),
+		radioName:   cfg.Model,
+		civAddr:     addr,
+		reconnectCh: make(chan struct{}, 1),
 	}
 	rb.rxGainBit.Store(math.Float64bits(cfg.RXGain))
 	rb.txGainBit.Store(math.Float64bits(cfg.TXGain))
@@ -293,6 +297,23 @@ func (b *RigBridge) addLog(msg string) {
 	b.logMu.Unlock()
 }
 
+// SetRecvTimeout overrides the ICOM UDP dead-peer receive timeout (primarily for testing).
+func (b *RigBridge) SetRecvTimeout(d time.Duration) {
+	b.recvTimeout.Store(int64(d))
+}
+
+// Reconnect requests an immediate disconnect and reconnection attempt for this rig.
+func (b *RigBridge) Reconnect() error {
+	if !b.cfg.Enabled {
+		return errors.New("rig is disabled")
+	}
+	select {
+	case b.reconnectCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 func (b *RigBridge) connectLoop(ctx context.Context) {
 	defer b.wg.Done()
 	backoff := time.Second
@@ -300,6 +321,11 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// Drain any queued manual reconnect token before attempting Connect.
+		select {
+		case <-b.reconnectCh:
+		default:
 		}
 		addr, autoCIV := config.ParseCIVAddress(b.cfg.CIVAddress, b.cfg.Model)
 		errCh := make(chan error, 1)
@@ -315,6 +341,7 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 			AudioSampleRate: b.cfg.AudioSampleRate,
 			TXBufferMs:      b.cfg.TXBufferMs,
 			PollInterval:    time.Duration(b.cfg.PollIntervalMs) * time.Millisecond,
+			RecvTimeout:     time.Duration(b.recvTimeout.Load()),
 			ClientName:      "icom-tci",
 		})
 
@@ -394,11 +421,15 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-b.reconnectCh:
+				backoff = time.Second
+				b.addLog("Manual reconnect requested")
+				continue
 			case <-time.After(backoff):
 			}
 			backoff *= 2
-			if backoff > 15*time.Second {
-				backoff = 15 * time.Second
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
 			}
 			continue
 		}
@@ -409,7 +440,7 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 		b.client = cl
 		b.clientMu.Unlock()
 
-		// Wait until shutdown or fatal stream error
+		// Wait until shutdown, manual reconnect, or fatal stream error
 		select {
 		case <-ctx.Done():
 			b.clientMu.Lock()
@@ -417,12 +448,27 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 			b.clientMu.Unlock()
 			cl.Close()
 			return
-		case err := <-errCh:
-			b.setError(err.Error())
-			b.addLog(fmt.Sprintf("Connection lost: %v", err))
+		case <-b.reconnectCh:
+			b.addLog("Manual reconnect requested")
 			b.pttActive.Store(false)
 			b.txAudioActive.Store(false)
 			b.txRing.Clear()
+			b.rxLevelBit.Store(math.Float64bits(-96.0))
+			b.txLevelBit.Store(math.Float64bits(-96.0))
+			b.clientMu.Lock()
+			b.client = nil
+			b.clientMu.Unlock()
+			cl.Close()
+			backoff = time.Second
+			continue
+		case err := <-errCh:
+			b.setError(err.Error())
+			b.addLog(fmt.Sprintf("Connection lost: %v (auto-reconnecting...)", err))
+			b.pttActive.Store(false)
+			b.txAudioActive.Store(false)
+			b.txRing.Clear()
+			b.rxLevelBit.Store(math.Float64bits(-96.0))
+			b.txLevelBit.Store(math.Float64bits(-96.0))
 			b.clientMu.Lock()
 			b.client = nil
 			b.clientMu.Unlock()
@@ -430,6 +476,8 @@ func (b *RigBridge) connectLoop(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-b.reconnectCh:
+				b.addLog("Manual reconnect requested")
 			case <-time.After(1 * time.Second):
 			}
 		}

@@ -52,7 +52,12 @@ type mockIcomRadio struct {
 
 func startMockIcomRadio(t *testing.T, name string, civAddr byte, user, pass string, initFreq uint64) *mockIcomRadio {
 	t.Helper()
-	ctrlConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	return startMockIcomRadioOnPort(t, 0, name, civAddr, user, pass, initFreq)
+}
+
+func startMockIcomRadioOnPort(t *testing.T, ctrlPort int, name string, civAddr byte, user, pass string, initFreq uint64) *mockIcomRadio {
+	t.Helper()
+	ctrlConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: ctrlPort})
 	if err != nil {
 		t.Fatalf("ctrl listen: %v", err)
 	}
@@ -1033,5 +1038,104 @@ func TestTXPowerAndSWRTelemetry(t *testing.T) {
 	}
 	if stRX.PeakTXPowerW < 4.9 || stRX.PeakSWR < 1.4 {
 		t.Fatalf("expected last-TX peak retained, got peakW=%.1f peakSWR=%.1f", stRX.PeakTXPowerW, stRX.PeakSWR)
+	}
+}
+
+func TestAutoReconnectAfterRadioSilentDrop(t *testing.T) {
+	radio1 := startMockIcomRadio(t, "IC-705", 0xA4, "u", "p", 7074000)
+	ctrlPort := radio1.ctrlPort
+
+	rc := config.RigConfig{
+		ID:              "ic705-recon",
+		Name:            "IC-705",
+		Model:           "IC-705",
+		Enabled:         true,
+		IcomHost:        "127.0.0.1",
+		IcomPort:        ctrlPort,
+		Username:        "u",
+		Password:        "p",
+		CIVAddress:      "0xA4",
+		AudioSampleRate: 16000,
+		TXBufferMs:      100,
+		PollIntervalMs:  200,
+		TCIListen:       "127.0.0.1:0",
+		RXGain:          1.0,
+		TXGain:          1.0,
+		MaxTXSeconds:    180,
+	}
+	b := NewRigBridge(rc)
+	b.SetRecvTimeout(600 * time.Millisecond)
+	if err := b.Start(); err != nil {
+		radio1.close()
+		t.Fatalf("bridge Start failed: %v", err)
+	}
+	defer b.Stop()
+
+	// 1. Wait for initial connection
+	waitConn := func(want bool, timeout time.Duration) bool {
+		dl := time.Now().Add(timeout)
+		for time.Now().Before(dl) {
+			if b.Status().Connected == want {
+				return true
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		return b.Status().Connected == want
+	}
+	if !waitConn(true, 5*time.Second) {
+		radio1.close()
+		t.Fatalf("initial connect timed out: %+v", b.Status())
+	}
+
+	// 2. Test manual reconnect while connected
+	if err := b.Reconnect(); err != nil {
+		radio1.close()
+		t.Fatalf("manual Reconnect failed: %v", err)
+	}
+	dl := time.Now().Add(3 * time.Second)
+	sawManualLog := false
+	for time.Now().Before(dl) {
+		st := b.Status()
+		for _, line := range st.Logs {
+			if strings.Contains(line, "Manual reconnect requested") {
+				sawManualLog = true
+				break
+			}
+		}
+		if sawManualLog && st.Connected {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !sawManualLog || !b.Status().Connected {
+		radio1.close()
+		t.Fatalf("expected manual reconnect to cycle and stay connected, sawLog=%v status=%+v", sawManualLog, b.Status())
+	}
+
+	// 3. Silently kill radio1 (no PktDisconnect sent — simulates power-off / Wi-Fi drop)
+	radio1.close()
+
+	// Watchdog must detect dead peer and transition Connected -> false within 3s
+	if !waitConn(false, 3*time.Second) {
+		t.Fatalf("expected bridge to detect silent radio drop within 3s, still connected: %+v", b.Status())
+	}
+
+	// 4. Start radio2 on the exact same control port with a new frequency
+	radio2 := startMockIcomRadioOnPort(t, ctrlPort, "IC-705", 0xA4, "u", "p", 14074000)
+	defer radio2.close()
+
+	// Bridge must automatically reconnect and pick up the new VFO frequency
+	if !waitConn(true, 6*time.Second) {
+		t.Fatalf("bridge did not auto-reconnect after radio came back: %+v", b.Status())
+	}
+	vfoDL := time.Now().Add(3 * time.Second)
+	for time.Now().Before(vfoDL) {
+		if b.Status().VFOA == 14074000 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if b.Status().VFOA != 14074000 {
+		t.Fatalf("expected VFO A 14074000 after auto-reconnect, got %d", b.Status().VFOA)
 	}
 }

@@ -166,6 +166,17 @@ func (m *Manager) DeleteRig(id string) error {
 	return nil
 }
 
+// ReconnectRig triggers an immediate disconnect/reconnect cycle for the given rig.
+func (m *Manager) ReconnectRig(id string) error {
+	m.mu.RLock()
+	b := m.bridges[id]
+	m.mu.RUnlock()
+	if b == nil {
+		return fmt.Errorf("rig %q not found", id)
+	}
+	return b.Reconnect()
+}
+
 // ToggleRig flips Enabled for a rig and restarts its bridge.
 func (m *Manager) ToggleRig(id string) error {
 	m.mu.RLock()

@@ -18,7 +18,7 @@ import (
 )
 
 // AppVersion is the semantic version reported by /api/app.
-const AppVersion = "1.0.6"
+const AppVersion = "1.0.7"
 
 //go:embed static/*
 var staticFS embed.FS
@@ -192,6 +192,13 @@ func (s *Server) handleRigAction(w http.ResponseWriter, r *http.Request) {
 		case "toggle":
 			if err := s.mgr.ToggleRig(id); err != nil {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		case "reconnect":
+			if err := s.mgr.ReconnectRig(id); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})

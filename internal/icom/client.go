@@ -42,6 +42,7 @@ type ClientConfig struct {
 	AudioSampleRate int
 	TXBufferMs      int
 	PollInterval    time.Duration
+	RecvTimeout     time.Duration
 	ClientName      string
 }
 
@@ -112,6 +113,9 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 500 * time.Millisecond
+	}
+	if cfg.RecvTimeout <= 0 {
+		cfg.RecvTimeout = DefaultRecvTimeout
 	}
 	if cfg.ClientName == "" {
 		cfg.ClientName = "icom-tci"
@@ -198,9 +202,16 @@ func (c *Client) Connect(parent context.Context) error {
 		return err
 	}
 
+	c.ctrlStream.SetRecvTimeout(c.cfg.RecvTimeout)
+	c.civStream.SetRecvTimeout(c.cfg.RecvTimeout)
+	c.audioStream.SetRecvTimeout(2 * c.cfg.RecvTimeout)
+
 	c.ctrlStream.SetHandlers(c.handleControlPacket, func(err error) {
-		if c.onError != nil && !c.closed.Load() {
-			c.onError(err)
+		if !c.closed.Load() {
+			c.logf("Stream error: %v", err)
+			if c.onError != nil {
+				c.onError(err)
+			}
 		}
 	})
 	c.ctrlStream.Start(ctx, ctrlAddr)
@@ -346,8 +357,11 @@ func (c *Client) Connect(parent context.Context) error {
 		return err
 	}
 	c.civStream.SetHandlers(c.handleCIVPacket, func(err error) {
-		if c.onError != nil && !c.closed.Load() {
-			c.onError(err)
+		if !c.closed.Load() {
+			c.logf("Stream error: %v", err)
+			if c.onError != nil {
+				c.onError(err)
+			}
 		}
 	})
 	c.civStream.Start(ctx, civAddr)
@@ -375,8 +389,11 @@ func (c *Client) Connect(parent context.Context) error {
 		return err
 	}
 	c.audioStream.SetHandlers(c.handleAudioPacket, func(err error) {
-		if c.onError != nil && !c.closed.Load() {
-			c.onError(err)
+		if !c.closed.Load() {
+			c.logf("Stream error: %v", err)
+			if c.onError != nil {
+				c.onError(err)
+			}
 		}
 	})
 	c.audioStream.Start(ctx, audioAddr)

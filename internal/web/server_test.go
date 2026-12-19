@@ -87,21 +87,42 @@ func TestWebAPIEndpoints(t *testing.T) {
 	}
 	_ = res.Body.Close()
 
-	// Add a new rig via POST /api/rigs, then DELETE /api/rigs/test-rig
+	// /api/rigs/ic7300mk2/reconnect (disabled by default -> 400)
+	res, err = http.Post(base+"/api/rigs/ic7300mk2/reconnect", "application/json", nil)
+	if err != nil || res.StatusCode != 400 {
+		t.Fatalf("expected 400 for disabled rig reconnect, got err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	// /api/rigs/nonexistent/reconnect (missing rig -> 400)
+	res, err = http.Post(base+"/api/rigs/nonexistent/reconnect", "application/json", nil)
+	if err != nil || res.StatusCode != 400 {
+		t.Fatalf("expected 400 for missing rig reconnect, got err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	// Add a new enabled rig via POST /api/rigs, test reconnect (200), then DELETE /api/rigs/test-rig
 	addBody := bytes.NewBufferString(`{
 		"id": "test-rig",
 		"name": "Test Rig",
 		"model": "IC-705",
-		"enabled": false,
-		"icom_host": "192.168.1.200",
-		"icom_port": 50001,
+		"enabled": true,
+		"icom_host": "127.0.0.1",
+		"icom_port": 59999,
 		"civ_address": "0xA4",
 		"audio_sample_rate": 16000,
-		"tci_listen": "127.0.0.1:40099"
+		"tci_listen": "127.0.0.1:0"
 	}`)
 	res, err = http.Post(base+"/api/rigs", "application/json", addBody)
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("add rig failed: err=%v res=%v", err, res)
+	}
+	_ = res.Body.Close()
+
+	// /api/rigs/test-rig/reconnect (enabled rig -> 200)
+	res, err = http.Post(base+"/api/rigs/test-rig/reconnect", "application/json", nil)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("expected 200 for enabled rig reconnect, got err=%v res=%v", err, res)
 	}
 	_ = res.Body.Close()
 
