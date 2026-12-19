@@ -18,6 +18,7 @@ const (
 
 	DefaultIC7300MK2Addr byte = 0xB6
 	DefaultIC705Addr     byte = 0xA4
+	DefaultIC9700Addr    byte = 0xA2
 )
 
 // CI-V operating mode codes.

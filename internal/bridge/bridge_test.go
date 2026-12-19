@@ -813,3 +813,107 @@ func TestIC705SetPTTRetryOnDroppedPacket(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 }
+
+func TestIC9700PresetAnd23cmBand(t *testing.T) {
+	ic9700 := startMockIcomRadio(t, "IC-9700", icom.DefaultIC9700Addr, "ham", "pass9700", 144174000)
+	defer ic9700.close()
+
+	cfg := config.Config{
+		WebListen: "127.0.0.1:0",
+		Rigs: []config.RigConfig{
+			{
+				ID:              "ic9700",
+				Name:            "IC-9700",
+				Model:           "IC-9700",
+				Enabled:         true,
+				IcomHost:        "127.0.0.1",
+				IcomPort:        ic9700.ctrlPort,
+				Username:        "ham",
+				Password:        "pass9700",
+				CIVAddress:      "", // verify default preset resolves to 0xA2
+				AudioSampleRate: 48000,
+				TXBufferMs:      100,
+				RXGain:          1.0,
+				TXGain:          1.0,
+				TCIListen:       "127.0.0.1:0",
+				MaxTXSeconds:    180,
+				PollIntervalMs:  200,
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, "")
+	mgr.StartAll()
+	defer mgr.StopAll()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sts := mgr.Statuses()
+		if len(sts) == 1 && sts[0].Connected {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	sts := mgr.Statuses()
+	if !sts[0].Connected {
+		t.Fatalf("ic9700 failed to connect: %+v", sts)
+	}
+	if sts[0].CIVAddr != "0xA2" {
+		t.Fatalf("expected IC-9700 default CI-V 0xA2, got %s", sts[0].CIVAddr)
+	}
+
+	cl, err := ws.Dial(sts[0].TCIListen, "/")
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	var sawLimits, sawInitVFO bool
+	for i := 0; i < 64; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read snapshot: %v", err)
+		}
+		if op == ws.OpText {
+			line := string(msg)
+			if line == "vfo_limits:144000000,1300000000;" {
+				sawLimits = true
+			}
+			if line == "vfo:0,0,144174000;" {
+				sawInitVFO = true
+			}
+			if line == "ready;" {
+				break
+			}
+		}
+	}
+	if !sawLimits || !sawInitVFO {
+		t.Fatalf("missing expected IC-9700 snapshot values: limits=%v initVFO=%v", sawLimits, sawInitVFO)
+	}
+
+	// Tune to 23cm FT8 (1296.174 MHz) over TCI
+	if err := cl.WriteText([]byte("vfo:0,0,1296174000;")); err != nil {
+		t.Fatalf("write 23cm vfo: %v", err)
+	}
+	got23cm := false
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read 23cm vfo response: %v", err)
+		}
+		if op == ws.OpText && string(msg) == "vfo:0,0,1296174000;" {
+			got23cm = true
+			break
+		}
+	}
+	if !got23cm {
+		t.Fatal("did not receive vfo:0,0,1296174000; after tuning IC-9700 to 23cm")
+	}
+	ic9700.mu.Lock()
+	radioVFOA := ic9700.vfoA
+	ic9700.mu.Unlock()
+	if radioVFOA != 1296174000 {
+		t.Fatalf("mock IC-9700 vfoA=%d want 1296174000", radioVFOA)
+	}
+}

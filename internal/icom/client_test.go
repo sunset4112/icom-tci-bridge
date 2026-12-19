@@ -23,7 +23,7 @@ func TestEncodePasscode(t *testing.T) {
 }
 
 func TestFreqBCDRoundTrip(t *testing.T) {
-	freqs := []uint64{7074000, 14074000, 50313000, 144174000, 432174000}
+	freqs := []uint64{7074000, 14074000, 50313000, 144174000, 432174000, 1296174000}
 	for _, hz := range freqs {
 		bcd := EncodeFreqBCD(hz)
 		got, err := DecodeFreqBCD(bcd[:])

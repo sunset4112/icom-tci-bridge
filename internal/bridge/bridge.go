@@ -98,6 +98,11 @@ func NewRigBridge(cfg config.RigConfig) *RigBridge {
 	rb.rxLevelBit.Store(math.Float64bits(-96.0))
 	rb.txLevelBit.Store(math.Float64bits(-96.0))
 
+	initVFO := uint64(14074000)
+	if preset.VFOMinHz > initVFO {
+		initVFO = 144174000 // 2m FT8 default for VHF/UHF/SHF rigs like IC-9700
+	}
+
 	rb.tciSrv = tci.NewServer(tci.ServerConfig{
 		ListenAddr:     cfg.TCIListen,
 		ICOMSampleRate: cfg.AudioSampleRate,
@@ -105,8 +110,8 @@ func NewRigBridge(cfg config.RigConfig) *RigBridge {
 			DeviceName: cfg.Name,
 			VFOMinHz:   preset.VFOMinHz,
 			VFOMaxHz:   preset.VFOMaxHz,
-			VFOA:       14074000,
-			VFOB:       14074000,
+			VFOA:       initVFO,
+			VFOB:       initVFO,
 			Mode:       "DIGU",
 			SMeterDBm:  -120,
 		},

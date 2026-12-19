@@ -34,11 +34,18 @@ var modelPresets = map[string]ModelPreset{
 		VFOMaxHz:       470000000,
 		DataModNote:    "SET > Connectors > MOD Input > DATA MOD = WLAN",
 	},
+	"IC-9700": {
+		Model:          "IC-9700",
+		DefaultCIVAddr: 0xA2,
+		VFOMinHz:       144000000,
+		VFOMaxHz:       1300000000,
+		DataModNote:    "SET > Connectors > MOD Input > DATA MOD = LAN",
+	},
 	"GENERIC": {
 		Model:          "GENERIC",
 		DefaultCIVAddr: 0x94,
 		VFOMinHz:       30000,
-		VFOMaxHz:       470000000,
+		VFOMaxHz:       1300000000,
 		DataModNote:    "SET > Connectors > MOD Input > DATA MOD = LAN/WLAN",
 	},
 }
@@ -57,6 +64,7 @@ func AllModelPresets() []ModelPreset {
 	return []ModelPreset{
 		modelPresets["IC-7300MK2"],
 		modelPresets["IC-705"],
+		modelPresets["IC-9700"],
 		modelPresets["GENERIC"],
 	}
 }

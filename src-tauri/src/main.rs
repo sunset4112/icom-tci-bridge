@@ -348,7 +348,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("基阳桥接器 (IC-7300MK2 / IC-705)")
+        .tooltip("基阳桥接器 (IC-7300MK2 / IC-705 / IC-9700)")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
