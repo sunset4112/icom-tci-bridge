@@ -616,8 +616,11 @@ function render() {
         ${r.last_error ? `<div class="err">错误: ${esc(r.last_error)}</div>` : ''}
 
         <details class="log-drawer" ${isOpen ? 'open' : ''} ontoggle="logDrawerOpen['${esc(r.id)}']=this.open">
-          <summary>运行日志 (${(r.logs || []).length} 条)</summary>
-          <div class="logs">${esc((r.logs || []).slice(-30).join('\n'))}</div>
+          <summary style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span>运行日志 (${(r.logs || []).length} 条 · 最新在上)</span>
+            <button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px" onclick="event.preventDefault();event.stopPropagation();copyLogs('${esc(r.id)}')">复制日志</button>
+          </summary>
+          <div class="logs">${esc((r.logs || []).slice(-30).reverse().join('\n'))}</div>
         </details>
 
         <div class="card-actions">
@@ -632,6 +635,13 @@ function render() {
 function copyText(txt) {
   navigator.clipboard?.writeText(txt);
   showToast('已复制 TCI 地址: ' + txt);
+}
+
+function copyLogs(id) {
+  const r = cachedRigs.find(x => x.id === id);
+  const txt = (r && r.logs ? r.logs : []).slice().reverse().join('\n');
+  navigator.clipboard?.writeText(txt);
+  showToast(`已复制 ${r ? r.name : id} 运行日志 (${(r && r.logs ? r.logs.length : 0)} 条)`);
 }
 
 function copyShareCmd() {

@@ -33,16 +33,18 @@ type mockIcomRadio struct {
 	civRemote   *net.UDPAddr
 	audioRemote *net.UDPAddr
 
-	mu        sync.Mutex
-	vfoA      uint64
-	vfoB      uint64
-	mode      byte
-	dataMode  bool
-	split     bool
-	ptt       bool
-	drive     int
-	rxAudioTx int
-	txAudioRx int
+	mu             sync.Mutex
+	vfoA           uint64
+	vfoB           uint64
+	mode           byte
+	dataMode       bool
+	split          bool
+	ptt            bool
+	dropFirstPTTOn bool
+	droppedPTTOnce bool
+	drive          int
+	rxAudioTx      int
+	txAudioRx      int
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -275,6 +277,10 @@ func (r *mockIcomRadio) handleCIV(f []byte) []byte {
 			return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, 0x1C, 0x00, v)
 		}
 		if len(data) >= 2 && data[0] == 0x00 {
+			if data[1] != 0x00 && r.dropFirstPTTOn && !r.droppedPTTOnce {
+				r.droppedPTTOnce = true
+				return nil
+			}
 			r.ptt = data[1] != 0x00
 			return icom.BuildCIVFrame(icom.ControllerAddr, r.civAddr, icom.CIVAck)
 		}
@@ -715,4 +721,95 @@ func TestIC705TestPTTAndResampledTX(t *testing.T) {
 	if txSamples == 0 {
 		t.Fatal("expected resampled 16 kHz TX audio samples delivered to mock IC-705")
 	}
+}
+
+func TestIC705SetPTTRetryOnDroppedPacket(t *testing.T) {
+	ic705 := startMockIcomRadio(t, "IC-705", 0xA4, "ham", "pass705", 3573000)
+	ic705.mu.Lock()
+	ic705.dropFirstPTTOn = true
+	ic705.mu.Unlock()
+	defer ic705.close()
+
+	cfg := config.Config{
+		WebListen: "127.0.0.1:0",
+		Rigs: []config.RigConfig{
+			{
+				ID:              "ic705",
+				Name:            "IC-705",
+				Model:           "IC-705",
+				Enabled:         true,
+				IcomHost:        "127.0.0.1",
+				IcomPort:        ic705.ctrlPort,
+				Username:        "ham",
+				Password:        "pass705",
+				CIVAddress:      "0xA4",
+				AudioSampleRate: 16000,
+				TXBufferMs:      100,
+				RXGain:          1.0,
+				TXGain:          1.0,
+				TCIListen:       "127.0.0.1:0",
+				MaxTXSeconds:    180,
+				PollIntervalMs:  200,
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, "")
+	mgr.StartAll()
+	defer mgr.StopAll()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sts := mgr.Statuses()
+		if len(sts) == 1 && sts[0].Connected {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	sts := mgr.Statuses()
+	if !sts[0].Connected {
+		t.Fatalf("ic705 failed to connect: %+v", sts)
+	}
+
+	cl, err := ws.Dial(sts[0].TCIListen, "/")
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer cl.Close()
+
+	for i := 0; i < 64; i++ {
+		op, msg, err := cl.ReadMessage()
+		if err != nil {
+			t.Fatalf("read snapshot: %v", err)
+		}
+		if op == ws.OpText && string(msg) == "ready;" {
+			break
+		}
+	}
+
+	if err := cl.WriteText([]byte("trx:0,true;")); err != nil {
+		t.Fatalf("write trx true: %v", err)
+	}
+
+	dl := time.Now().Add(2 * time.Second)
+	gotPTT := false
+	for time.Now().Before(dl) {
+		ic705.mu.Lock()
+		ptt := ic705.ptt
+		dropped := ic705.droppedPTTOnce
+		ic705.mu.Unlock()
+		if dropped && ptt {
+			gotPTT = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !gotPTT {
+		t.Fatalf("expected SetPTT(true) retry to succeed after first dropped 0x1C packet; logs=%v", mgr.Statuses()[0].Logs)
+	}
+
+	if err := cl.WriteText([]byte("trx:0,false;")); err != nil {
+		t.Fatalf("write trx false: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
 }

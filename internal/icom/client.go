@@ -582,7 +582,12 @@ func (c *Client) sendCIVRaw(frame []byte) error {
 }
 
 func (c *Client) sendCIVAndWait(ctx context.Context, cmd byte, data ...byte) ([]byte, error) {
-	return c.sendCIVAndWaitTimeout(ctx, 800*time.Millisecond, cmd, data...)
+	resp, err := c.sendCIVAndWaitTimeout(ctx, 450*time.Millisecond, cmd, data...)
+	if err == nil || ctx.Err() != nil || c.closed.Load() {
+		return resp, err
+	}
+	// Retry once on timeout to recover from single-packet UDP drops over IC-705 Wi-Fi AP
+	return c.sendCIVAndWaitTimeout(ctx, 550*time.Millisecond, cmd, data...)
 }
 
 func (c *Client) sendCIVAndWaitTimeout(ctx context.Context, timeout time.Duration, cmd byte, data ...byte) ([]byte, error) {
